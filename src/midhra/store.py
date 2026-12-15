@@ -221,6 +221,23 @@ class FunctionStore:
             ).fetchall()
         return [dict(zip(cols, r)) for r in rows]
 
+    def add_usage(self, usage: dict[str, float]) -> None:
+        """Add one run's LLM usage (calls, tokens, cost) to the running totals."""
+        with self._lock, self._conn:
+            for key, value in usage.items():
+                row = self._conn.execute(
+                    "SELECT value FROM meta WHERE key = ?", (f"usage.{key}",)
+                ).fetchone()
+                total = float(row[0]) + float(value) if row else float(value)
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"usage.{key}", str(total))
+                )
+
+    def usage(self) -> dict[str, float]:
+        with self._lock:
+            rows = self._conn.execute("SELECT key, value FROM meta WHERE key LIKE 'usage.%'")
+            return {k[len("usage."):]: float(v) for k, v in rows}
+
     # -- reads -------------------------------------------------------------
 
     def get(self, function_id: str) -> FunctionRecord | None:

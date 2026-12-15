@@ -15,6 +15,7 @@ or all of it in one go: ``midhra run``.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import difflib
 import os
 import subprocess
@@ -73,6 +74,18 @@ def _config(args: argparse.Namespace) -> Config:
 
 def _store(root: Path) -> FunctionStore:
     return FunctionStore(root / STATE_DIR / DB_FILE)
+
+
+@contextlib.contextmanager
+def _tracked(root: Path, llm):
+    """The store, with this command's LLM usage added to its totals on the way out."""
+    with _store(root) as store:
+        try:
+            yield store
+        finally:
+            usage = getattr(llm, "usage", None)
+            if usage:
+                store.add_usage(usage)
 
 
 def _index(root: Path, cfg: Config):
@@ -337,7 +350,7 @@ def _print_settings(cfg: Config) -> None:
 def cmd_scan(args: argparse.Namespace) -> int:
     root, cfg = _root(args), _config(args)
     llm = _llm(cfg)
-    with _store(root) as store:
+    with _tracked(root, llm) as store:
         _prepare(root, cfg, store, _index(root, cfg), llm)
         stats = store.stats()
     langs = ", ".join(f"{lang} {n}" for lang, n in stats["by_language"].items())
@@ -353,7 +366,7 @@ def cmd_find(args: argparse.Namespace) -> int:
 
     root, cfg = _root(args), _config(args)
     llm = _llm(cfg)
-    with _store(root) as store:
+    with _tracked(root, llm) as store:
         index = _index(root, cfg)
         _prepare(root, cfg, store, index, llm)
         with _progress() as progress:
@@ -507,7 +520,7 @@ def cmd_fix(args: argparse.Namespace) -> int:
                 f"\n[bold]Round {number}[/]: {len(findings.accepted)} pair(s) to merge"
             )
 
-    with _store(root) as store:
+    with _tracked(root, llm) as store:
         index = _index(root, cfg)
         _prepare(root, cfg, store, index, llm)
         report = fix(
@@ -565,6 +578,122 @@ def cmd_run(args: argparse.Namespace) -> int:
     console.print()
     console.print(Panel.fit("[bold]2/2[/] Merging duplicates", border_style="cyan"))
     return cmd_fix(args)
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    """Before/after numbers: the code at a git ref (default HEAD) vs the working tree."""
+    import json as jsonlib
+
+    from midhra.fuse import run_tests
+    from midhra.metrics import measure, snapshot
+
+    root, cfg = _root(args), _config(args)
+    try:
+        base_dir = snapshot(root, args.base)
+    except Exception as exc:  # not a git repo, bad ref
+        raise CliError(f"Could not read the code at {args.base!r}: {exc}") from None
+    with base_dir, _progress() as progress:
+        progress.add_task(f"Measuring the code at {args.base}", total=None)
+        before = measure(base_dir.name, exclude=cfg.exclude, use_gitignore=False)
+        progress.add_task("Measuring the working tree", total=None)
+        after = measure(root, exclude=cfg.exclude, use_gitignore=False)
+        tests = None
+        if args.tests:
+            if not cfg.test_command:
+                raise CliError("--tests needs a test command (midhra init or --test-cmd).")
+            progress.add_task("Running the tests on both versions", total=None)
+            results = {}
+            for label, where in (("before", base_dir.name), ("after", str(root))):
+                start = time.monotonic()
+                ok, output = run_tests(where, cfg.test_command)
+                results[label] = {"passed": ok, "seconds": round(time.monotonic() - start, 1),
+                                  "tail": output.strip().splitlines()[-3:]}
+            tests = results
+
+    merges: dict[str, int] = {}
+    usage: dict[str, float] = {}
+    examples: list[dict] = []
+    db = root / STATE_DIR / DB_FILE
+    if db.exists():
+        with _store(root) as store:
+            usage = store.usage()
+            for j in store.judgments():
+                outcome = j["outcome"]
+                if outcome == "merged" and j["detail"].startswith("both methods now call"):
+                    outcome = "merged (shared body)"
+                merges[outcome] = merges.get(outcome, 0) + 1
+                if j["outcome"] == "merged" and len(examples) < 5:
+                    examples.append({"detail": j["detail"], "verdict": j["verdict"]})
+
+    rows = [
+        ("Code lines", before.code_lines, after.code_lines, "fewer is better"),
+        ("Functions", before.functions, after.functions, ""),
+        ("Duplicated lines", before.duplicated_lines, after.duplicated_lines,
+         f"runs of ≥{50} identical tokens"),
+        ("Duplication", f"{before.duplication_pct:.2f}%", f"{after.duplication_pct:.2f}%", ""),
+        ("Duplicate blocks", before.duplicate_blocks, after.duplicate_blocks, ""),
+        ("Exact-duplicate functions", before.exact_duplicate_functions,
+         after.exact_duplicate_functions, "identical bodies"),
+        ("Avg function length", f"{before.avg_function_lines:.1f}",
+         f"{after.avg_function_lines:.1f}", "lines"),
+        ("Total complexity", before.complexity_total, after.complexity_total, "cyclomatic"),
+    ]
+    t = Table(title=f"Midhra report: {args.base} → working tree", title_justify="left")
+    for col in ("Metric", "Before", "After", "Change", ""):
+        t.add_column(col, justify="right" if col in ("Before", "After", "Change") else "left")
+
+    def change(b, a) -> str:
+        if isinstance(b, str):
+            bv, av = float(b.rstrip("%")), float(a.rstrip("%"))
+            d = av - bv
+            return f"{d:+.2f}{'%' if b.endswith('%') else ''}"
+        d = a - b
+        pct = f" ({100 * d / b:+.1f}%)" if b else ""
+        return f"{d:+,}{pct}"
+
+    for name, b, a, note in rows:
+        t.add_row(name, f"{b:,}" if isinstance(b, int) else b,
+                  f"{a:,}" if isinstance(a, int) else a, change(b, a), f"[dim]{note}[/]")
+    console.print(t)
+    if merges:
+        console.print("Pairs: " + ", ".join(f"{n} {k}" for k, n in sorted(merges.items())))
+    if usage:
+        cost = f", ${usage.get('cost', 0):.2f}" if usage.get("cost") else ""
+        console.print(
+            f"LLM usage: {int(usage.get('calls', 0)):,} calls, "
+            f"{int(usage.get('prompt_tokens', 0)):,} prompt + "
+            f"{int(usage.get('completion_tokens', 0)):,} completion tokens{cost}"
+        )
+    if tests:
+        for label in ("before", "after"):
+            r = tests[label]
+            mark = "[green]pass[/]" if r["passed"] else "[red]FAIL[/]"
+            console.print(f"Tests {label}: {mark} in {r['seconds']}s")
+
+    data = {"base": args.base, "before": before.to_dict(), "after": after.to_dict(),
+            "pairs": merges, "usage": usage, "tests": tests}
+    if args.json:
+        Path(args.json).write_text(jsonlib.dumps(data, indent=2))
+        console.print(f"[green]✓[/] Wrote {args.json}")
+    if args.markdown:
+        md = [f"# Midhra report: `{args.base}` → working tree", "",
+              "| Metric | Before | After | Change |", "| --- | ---: | ---: | ---: |"]
+        for name, b, a, _ in rows:
+            bs = f"{b:,}" if isinstance(b, int) else b
+            as_ = f"{a:,}" if isinstance(a, int) else a
+            md.append(f"| {name} | {bs} | {as_} | {change(b, a)} |")
+        if merges:
+            md += ["", "Pairs: " + ", ".join(f"{n} {k}" for k, n in sorted(merges.items()))]
+        if usage:
+            md += ["", f"LLM usage: {int(usage.get('calls', 0)):,} calls, "
+                   f"{int(usage.get('prompt_tokens', 0)) + int(usage.get('completion_tokens', 0)):,}"
+                   f" tokens" + (f", ${usage['cost']:.2f}" if usage.get("cost") else "")]
+        if tests:
+            md += ["", *(f"Tests {k}: {'pass' if v['passed'] else 'FAIL'} in {v['seconds']}s"
+                         for k, v in tests.items())]
+        Path(args.markdown).write_text("\n".join(md) + "\n")
+        console.print(f"[green]✓[/] Wrote {args.markdown}")
+    return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -698,6 +827,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--allow-dirty", action="store_true", help="run with uncommitted changes")
     s.add_argument("--max-rounds", type=int, default=10, help="stop after N rounds (default 10)")
     model_opts(s)
+
+    s = cmd("report", "before/after numbers: duplication, size, complexity, cost", cmd_report)
+    s.add_argument("--base", default="HEAD",
+                   help="git ref with the code before Midhra (default: HEAD, the last commit)")
+    s.add_argument("--tests", action="store_true", help="also run the tests on both versions")
+    s.add_argument("--test-cmd", dest="test_command", help="override the test command")
+    s.add_argument("--markdown", metavar="FILE", help="also write the report as Markdown")
+    s.add_argument("--json", metavar="FILE", help="also write the numbers as JSON")
 
     s = cmd("key", "add or check your API key (saved privately in .env)", cmd_key)
     s.add_argument("--check", action="store_true", help="check the saved key works")

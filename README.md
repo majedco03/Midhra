@@ -43,6 +43,8 @@ midhra status   # settings and progress
 
 `midhra fix` runs your tests after every merge and puts every file back if they fail. It won't start with uncommitted changes, so whatever it does is one `git diff` to review before you commit. At each merge you answer **y**es, **n**o, **a**ll remaining, or **q**uit. `--yes` applies every safe merge without asking.
 
+`midhra report` shows what a run changed, in numbers. It compares the last commit (or any `--base` ref) with the working tree: code lines, functions, duplicated lines and duplication % (runs of 50+ identical tokens, measured like PMD CPD / jscpd), exact-duplicate functions, average function length, total cyclomatic complexity, and the LLM calls, tokens and cost spent so far. `--tests` runs your tests on both versions, and `--markdown FILE` / `--json FILE` save the report.
+
 Other commands: `midhra list` (functions found), `midhra show <id>` (one function with its description), `midhra languages`. Every command has `--help`.
 
 ## Choose a model

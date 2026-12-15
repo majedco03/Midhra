@@ -87,6 +87,9 @@ class OpenAICompatibleLLM:
         )
         self._lock = threading.Lock()
         self._next_slot = 0.0
+        self.usage: dict[str, float] = {
+            "calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0
+        }
 
     def _throttle(self) -> None:
         rpm = self.settings.requests_per_minute
@@ -101,12 +104,26 @@ class OpenAICompatibleLLM:
 
     def complete(self, system: str, user: str, *, max_tokens: int = 1024) -> str:
         self._throttle()
+        extra = {}
+        if "openrouter.ai" in (self.settings.base_url or DEFAULT_BASE_URL):
+            extra = {"usage": {"include": True}}  # OpenRouter then reports the cost
         response = self._client.chat.completions.create(
             model=self.settings.model,
             messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
             temperature=self.settings.temperature,
             max_tokens=max_tokens,
+            extra_body=extra or None,
         )
+        u = getattr(response, "usage", None)
+        with self._lock:
+            self.usage["calls"] += 1
+            if u is not None:
+                self.usage["prompt_tokens"] += getattr(u, "prompt_tokens", 0) or 0
+                self.usage["completion_tokens"] += getattr(u, "completion_tokens", 0) or 0
+                cost = getattr(u, "cost", None)
+                if cost is None and getattr(u, "model_extra", None):
+                    cost = u.model_extra.get("cost")
+                self.usage["cost"] += float(cost or 0)
         if not response.choices:
             raise LLMError("empty response")
         return (response.choices[0].message.content or "").strip()
