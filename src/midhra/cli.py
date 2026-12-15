@@ -527,6 +527,7 @@ def cmd_fix(args: argparse.Namespace) -> int:
             root, store, index, llm, _scanner(root, cfg),
             threshold=cfg.threshold,
             test_command=None if args.no_tests else cfg.test_command,
+            test_batch=args.test_batch,
             max_rounds=args.max_rounds, batch_size=args.batch_size, max_pairs=args.max_pairs,
             workers=cfg.workers,
             confirm=confirm, on_event=on_event, on_round=on_round,
@@ -816,6 +817,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-tests", action="store_true", help="merge without running tests")
     s.add_argument("--allow-dirty", action="store_true", help="run with uncommitted changes")
     s.add_argument("--max-rounds", type=int, default=10, help="stop after N rounds (default 10)")
+    s.add_argument("--test-batch", type=int, default=1, metavar="N",
+                   help="run the tests once per N merges and bisect failures (default 1: after each)")
     model_opts(s)
 
     s = cmd("run", "do everything at once: set up if needed, scan, find and fix", cmd_run)
@@ -826,6 +829,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-tests", action="store_true", help="merge without running tests")
     s.add_argument("--allow-dirty", action="store_true", help="run with uncommitted changes")
     s.add_argument("--max-rounds", type=int, default=10, help="stop after N rounds (default 10)")
+    s.add_argument("--test-batch", type=int, default=1, metavar="N",
+                   help="run the tests once per N merges and bisect failures (default 1: after each)")
     model_opts(s)
 
     s = cmd("report", "before/after numbers: duplication, size, complexity, cost", cmd_report)

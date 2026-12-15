@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from midhra.describe import DescribeResult, describe_functions
-from midhra.fuse import MergePlan, MergeRefused, merge, pair_blocker, plan_merge
+from midhra.fuse import MergePlan, MergeRefused, merge, pair_blocker, plan_merge, restore, run_tests
 from midhra.index import Pair, VectorIndex
 from midhra.judge import DIFFERENT, Judgment, judge_pairs
 from midhra.llm import LLM
@@ -168,6 +168,7 @@ def fix(
     *,
     threshold: float = 0.85,
     test_command: str | None = None,
+    test_batch: int = 1,
     max_rounds: int = 10,
     batch_size: int = 50,
     max_pairs: int | None = None,
@@ -181,9 +182,21 @@ def fix(
 
     ``confirm`` sees each merge before it happens and answers yes, no, all
     (yes to the rest) or quit. Without it every safe merge is applied.
+
+    ``test_batch`` merges that many pairs before running the tests once. When
+    a batch fails, it is rolled back and split in half until each failing
+    merge is found on its own, so every merge that stays has passed the tests
+    together with the ones before it. 1 tests after every merge.
     """
     report = FixReport()
     ask = confirm
+    test_batch = max(1, test_batch)
+
+    def emit(event: MergeEvent) -> None:
+        report.events.append(event)
+        if on_event:
+            on_event(event)
+
     for number in range(1, max_rounds + 1):
         report.rounds = number
         prepare(store, index, llm, scanner, workers=workers)
@@ -193,50 +206,89 @@ def fix(
         )
         if on_round:
             on_round(number, findings)
-        merged_this_round = 0
+        before = report.merged
+        pending: list[Judgment] = []
         for j in findings.accepted:
-            # Earlier merges moved code around: work from fresh records.
-            keep, remove = store.get(j.keep.id), store.get(j.remove.id)
-            if (
-                keep is None
-                or remove is None
-                or keep.content_hash != j.keep.content_hash
-                or remove.content_hash != j.remove.content_hash
-            ):
-                continue  # paired again next round if still similar
-            event = _merge_one(root, store, j, keep, remove, test_command, ask)
-            if event.outcome == QUIT:
-                report.stopped = True
-                return report
-            if event.outcome == ALL:
-                ask = None
-                event = _merge_one(root, store, j, keep, remove, test_command, None)
-            report.events.append(event)
-            if on_event:
-                on_event(event)
-            if event.outcome == "merged":
-                merged_this_round += 1
-                scanner.scan(store)
-        if merged_this_round == 0:
+            if ask is not None:
+                fresh = _fresh(store, j)
+                if fresh is None:
+                    continue  # paired again next round if still similar
+                try:
+                    plan = plan_merge(root, store, fresh[0], fresh[1], j.fused_code)
+                except MergeRefused as exc:
+                    store.record_judgment(fresh[0], fresh[1], j.verdict, "refused", str(exc))
+                    emit(MergeEvent(j, "refused", str(exc)))
+                    continue
+                answer = ask(j, plan)
+                if answer == QUIT:
+                    _merge_batch(root, store, scanner, pending, test_command, emit)
+                    report.stopped = True
+                    return report
+                if answer == NO:
+                    store.record_judgment(fresh[0], fresh[1], j.verdict, "declined", "declined by user")
+                    emit(MergeEvent(j, "declined"))
+                    continue
+                if answer == ALL:
+                    ask = None
+            pending.append(j)
+            if len(pending) >= test_batch:
+                _merge_batch(root, store, scanner, pending, test_command, emit)
+                pending = []
+        _merge_batch(root, store, scanner, pending, test_command, emit)
+        if report.merged == before:
             break
     return report
 
 
-def _merge_one(root, store, j, keep, remove, test_command, ask) -> MergeEvent:
-    if ask is not None:
-        try:
-            plan = plan_merge(root, store, keep, remove, j.fused_code)
-        except MergeRefused as exc:
-            store.record_judgment(keep, remove, j.verdict, "refused", str(exc))
-            return MergeEvent(j, "refused", str(exc))
-        answer = ask(j, plan)
-        if answer == QUIT:
-            return MergeEvent(j, QUIT)
-        if answer == NO:
-            store.record_judgment(keep, remove, j.verdict, "declined", "declined by user")
-            return MergeEvent(j, "declined")
-        if answer == ALL:
-            return MergeEvent(j, ALL)
-    outcome = merge(root, store, keep, remove, j.fused_code, test_command=test_command)
-    store.record_judgment(keep, remove, j.verdict, outcome.outcome, outcome.detail)
-    return MergeEvent(j, outcome.outcome, outcome.detail, outcome.files)
+def _fresh(store: FunctionStore, j: Judgment):
+    """Current records for a judgment, or None when earlier merges changed them."""
+    keep, remove = store.get(j.keep.id), store.get(j.remove.id)
+    if (
+        keep is None
+        or remove is None
+        or keep.content_hash != j.keep.content_hash
+        or remove.content_hash != j.remove.content_hash
+    ):
+        return None
+    return keep, remove
+
+
+def _merge_batch(root, store, scanner, batch, test_command, emit) -> None:
+    """Apply ``batch`` untested, run the tests once, and bisect on failure."""
+    if not batch:
+        return
+    snapshot: dict[str, bytes] = {}
+    applied: list[tuple[Judgment, object, object, object]] = []
+    for j in batch:
+        fresh = _fresh(store, j)
+        if fresh is None:
+            continue  # paired again next round if still similar
+        keep, remove = fresh
+        outcome = merge(root, store, keep, remove, j.fused_code, test_command=None)
+        if not outcome.merged:
+            store.record_judgment(keep, remove, j.verdict, outcome.outcome, outcome.detail)
+            emit(MergeEvent(j, outcome.outcome, outcome.detail, outcome.files))
+            continue
+        for path, data in outcome.backups.items():
+            snapshot.setdefault(path, data)
+        applied.append((j, keep, remove, outcome))
+        scanner.scan(store)
+    if not applied:
+        return
+    ok, output = (True, "") if not test_command else run_tests(root, test_command)
+    if ok:
+        for j, keep, remove, outcome in applied:
+            store.record_judgment(keep, remove, j.verdict, "merged", outcome.detail)
+            emit(MergeEvent(j, "merged", outcome.detail, outcome.files))
+        return
+    restore(root, snapshot)
+    scanner.scan(store)
+    if len(applied) == 1:
+        j, keep, remove, outcome = applied[0]
+        store.record_judgment(keep, remove, j.verdict, "tests-failed", output)
+        emit(MergeEvent(j, "tests-failed", output, outcome.files))
+        return
+    half = len(applied) // 2
+    items = [a[0] for a in applied]
+    _merge_batch(root, store, scanner, items[:half], test_command, emit)
+    _merge_batch(root, store, scanner, items[half:], test_command, emit)

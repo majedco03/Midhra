@@ -87,6 +87,8 @@ class MergeOutcome:
     """``merged``, ``refused``, ``stale``, ``syntax-error`` or ``tests-failed``."""
     detail: str = ""
     files: list[str] = field(default_factory=list)
+    backups: dict[str, bytes] = field(default_factory=dict, repr=False)
+    """Original contents of the changed files, for :func:`restore`."""
 
 
 # -- planning ---------------------------------------------------------------
@@ -652,4 +654,4 @@ def merge(
         detail = f"both methods now call {plan.helper}"
     else:
         detail = f"{plan.references} reference(s) updated in {len(files)} file(s)"
-    return MergeOutcome(True, "merged", detail, files)
+    return MergeOutcome(True, "merged", detail, files, backups)

@@ -145,3 +145,40 @@ def test_unmergeable_pairs_are_never_sent_to_the_model(tmp_path):
     assert (found.judgments, found.skipped) == ([], 1)
     assert len(llm.calls) == calls
     assert [j["outcome"] for j in store.judgments()] == ["unmergeable"]
+
+
+def test_batched_tests_bisect_to_the_failing_merge(tmp_path):
+    root = tmp_path / "r"
+    root.mkdir()
+    bodies = {
+        1: "return sorted(items, key=len)[:3]",
+        2: "return {k: v for k, v in pairs if v}",
+        3: "return text.strip().upper()",
+    }
+    verdicts = {}
+    for n, body in bodies.items():
+        (root / f"p{n}.py").write_text(
+            f"def a{n}(items, pairs, text):\n    {body}\n\n\n"
+            f"def b{n}(items, pairs, text):\n    {body}\n")
+        verdicts[frozenset({f"a{n}", f"b{n}"})] = {
+            "verdict": "identical", "keep": "A", "reason": "same"}
+    # The tests break when p2.py loses either function; runs.txt counts runs.
+    (root / "check.py").write_text(
+        "import pathlib, sys\n"
+        "with open('runs.txt', 'a') as fh: fh.write('x')\n"
+        "sys.exit(pathlib.Path('p2.py').read_text().count('def ') != 2)\n")
+    store = FunctionStore()
+    index = VectorIndex(tmp_path / "chroma", embedder=fake_embedder)
+    scanner = Scanner(root, use_gitignore=False)
+    report = fix(root, store, index, FakeLLM(verdicts), scanner, threshold=0.75,
+                 test_command=f"{sys.executable} check.py", test_batch=10)
+    outcomes = sorted((e.judgment.keep.path, e.outcome) for e in report.events)
+    assert outcomes == [("p1.py", "merged"), ("p2.py", "tests-failed"), ("p3.py", "merged")]
+    assert (root / "p2.py").read_text().count("def ") == 2
+    assert (root / "p1.py").read_text().count("def ") == 1
+    assert (root / "p3.py").read_text().count("def ") == 1
+    # One run for the batch, then the halves: far fewer than one per merge
+    # would be if there were many; here 3 merges take at most 5 runs.
+    assert len((root / "runs.txt").read_text()) <= 5
+    final = {j["outcome"] for j in store.judgments()}
+    assert final == {"merged", "tests-failed"}
