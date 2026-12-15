@@ -57,6 +57,17 @@ CREATE TABLE IF NOT EXISTS functions (
     description    TEXT,
     extra          TEXT NOT NULL DEFAULT '{}'
 );
+CREATE TABLE IF NOT EXISTS judgments (
+    a_id       TEXT NOT NULL,
+    b_id       TEXT NOT NULL,
+    a_hash     TEXT NOT NULL,
+    b_hash     TEXT NOT NULL,
+    verdict    TEXT NOT NULL,
+    outcome    TEXT NOT NULL,
+    detail     TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    PRIMARY KEY (a_id, b_id, a_hash, b_hash)
+);
 CREATE INDEX IF NOT EXISTS functions_path      ON functions(path);
 CREATE INDEX IF NOT EXISTS functions_name      ON functions(name);
 CREATE INDEX IF NOT EXISTS functions_body_hash ON functions(body_hash);
@@ -177,6 +188,39 @@ class FunctionStore:
             if cur.rowcount == 0:
                 raise KeyError(function_id)
 
+    def record_judgment(
+        self, a: FunctionRecord, b: FunctionRecord, verdict: str, outcome: str, detail: str = ""
+    ) -> None:
+        """Remember what happened to a pair so the loop never asks about it twice.
+
+        The pair is keyed by both ids and both content hashes: once either
+        function's code changes, the pair is new again.
+        """
+        (a, b) = sorted((a, b), key=lambda f: f.id)
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO judgments VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (a.id, b.id, a.content_hash, b.content_hash, verdict, outcome, detail, time.time()),
+            )
+
+    def judged(self, a: FunctionRecord, b: FunctionRecord) -> dict[str, str] | None:
+        (a, b) = sorted((a, b), key=lambda f: f.id)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT verdict, outcome, detail FROM judgments "
+                "WHERE a_id = ? AND b_id = ? AND a_hash = ? AND b_hash = ?",
+                (a.id, b.id, a.content_hash, b.content_hash),
+            ).fetchone()
+        return None if row is None else dict(zip(("verdict", "outcome", "detail"), row))
+
+    def judgments(self) -> list[dict[str, Any]]:
+        cols = ("a_id", "b_id", "a_hash", "b_hash", "verdict", "outcome", "detail", "created_at")
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT {', '.join(cols)} FROM judgments ORDER BY created_at"
+            ).fetchall()
+        return [dict(zip(cols, r)) for r in rows]
+
     # -- reads -------------------------------------------------------------
 
     def get(self, function_id: str) -> FunctionRecord | None:
@@ -220,6 +264,12 @@ class FunctionStore:
     def file_hashes(self) -> dict[str, str]:
         with self._lock:
             return dict(self._conn.execute("SELECT path, sha256 FROM files"))
+
+    def files(self, languages: set[str] | None = None) -> list[str]:
+        """Stored file paths, optionally only those in the given languages."""
+        with self._lock:
+            rows = self._conn.execute("SELECT path, language FROM files ORDER BY path").fetchall()
+        return [p for p, lang in rows if languages is None or lang in languages]
 
     def identical_bodies(self) -> list[list[FunctionRecord]]:
         """Groups of two or more functions whose bodies are textually identical."""

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import multiprocessing
 import os
 import re
 import subprocess
@@ -229,7 +230,9 @@ class Scanner:
     def _scan_many(self, jobs: list[tuple[str, str]]) -> Iterator[FileScan | tuple[str, str]]:
         root = str(self.root)
         if self.workers > 1 and len(jobs) >= _PARALLEL_THRESHOLD:
-            with ProcessPoolExecutor(max_workers=self.workers) as pool:
+            # spawn, not fork: callers may have threads running (e.g. Chroma's).
+            ctx = multiprocessing.get_context("spawn")
+            with ProcessPoolExecutor(max_workers=self.workers, mp_context=ctx) as pool:
                 yield from pool.map(
                     _scan_job, [root] * len(jobs), *zip(*jobs), chunksize=16
                 )

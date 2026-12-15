@@ -1,0 +1,68 @@
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import pytest
+
+from midhra.llm import LLMError, LLMSettings, OpenAICompatibleLLM, parse_json_object
+
+
+def test_parse_json_object_tolerates_fences_and_chatter():
+    assert parse_json_object('```json\n{"a": 1}\n```') == {"a": 1}
+    assert parse_json_object('Sure! {"a": {"b": 2}} hope that helps') == {"a": {"b": 2}}
+    with pytest.raises(LLMError):
+        parse_json_object("no json here")
+    with pytest.raises(LLMError):
+        parse_json_object("[1, 2]")
+
+
+def test_settings_from_env(monkeypatch):
+    monkeypatch.setenv("MIDHRA_MODEL", "m1")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k1")
+    monkeypatch.delenv("MIDHRA_API_KEY", raising=False)
+    monkeypatch.delenv("MIDHRA_BASE_URL", raising=False)
+    s = LLMSettings.from_env(model=None, base_url="http://localhost:11434/v1")
+    assert (s.model, s.api_key, s.base_url) == ("m1", "k1", "http://localhost:11434/v1")
+
+
+def test_missing_model_is_explained():
+    with pytest.raises(LLMError, match="MIDHRA_MODEL"):
+        OpenAICompatibleLLM(LLMSettings(model=None))
+
+
+def test_talks_to_any_openai_compatible_server():
+    seen = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.update(path=self.path, body=body, auth=self.headers.get("Authorization"))
+            reply = {
+                "id": "x", "object": "chat.completion", "created": 0, "model": body["model"],
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": "  adds numbers  "}}],
+            }
+            data = json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        llm = OpenAICompatibleLLM(LLMSettings(
+            model="local-model", base_url=f"http://127.0.0.1:{server.server_port}/v1",
+            api_key="secret", max_retries=0,
+        ))
+        assert llm.complete("sys", "user") == "adds numbers"
+    finally:
+        server.shutdown()
+    assert seen["path"] == "/v1/chat/completions"
+    assert seen["auth"] == "Bearer secret"
+    assert seen["body"]["model"] == "local-model"
+    assert [m["role"] for m in seen["body"]["messages"]] == ["system", "user"]

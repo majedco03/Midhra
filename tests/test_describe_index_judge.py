@@ -1,0 +1,92 @@
+import pytest
+
+from fakes import FakeLLM, fake_embedder
+from midhra.describe import describe_functions
+from midhra.index import Pair, VectorIndex
+from midhra.judge import DIFFERENT, FUSABLE, IDENTICAL, judge_pair
+from midhra.scanner import scan_source
+from midhra.store import FunctionStore
+
+
+@pytest.fixture
+def store():
+    with FunctionStore() as s:
+        yield s
+
+
+def add(store, path, lang, code):
+    store.replace_file(scan_source(code.encode(), lang, path))
+
+
+def test_describe_fills_every_description_and_survives_failures(store):
+    add(store, "a.py", "python", "def a(x):\n    return x + 1\n\ndef b(y):\n    return y * 2\n")
+    result = describe_functions(store, FakeLLM(fail_on="y * 2"), workers=4)
+    assert result.described == 1 and len(result.failures) == 1
+    assert [f.name for f in store.find(described=True)] == ["a"]
+    again = describe_functions(store, FakeLLM(), workers=4)
+    assert again.described == 1 and len(store.find(described=False)) == 0
+
+
+def test_index_sync_is_incremental(store, tmp_path):
+    add(store, "a.py", "python", "def a(x):\n    return x + 1\n")
+    describe_functions(store, FakeLLM())
+    index = VectorIndex(tmp_path / "chroma", embedder=fake_embedder)
+    assert index.sync(store) == (1, 0)
+    assert index.sync(store) == (0, 0)
+    store.remove_file("a.py")
+    assert index.sync(store) == (0, 1)
+    assert len(index) == 0
+
+
+def test_candidate_pairs(store, tmp_path):
+    add(store, "a.py", "python",
+        "def total(xs):\n    return sum(x.price for x in xs)\n\n"
+        "def unrelated(path):\n    return open(path).read()\n")
+    add(store, "b.py", "python", "def cart_sum(items):\n    return sum(x.price for x in items)\n")
+    add(store, "c.js", "javascript", "function total(xs) { return sum(x.price for x in xs) }\n")
+    add(store, "d.py", "python",
+        "class A:\n    def __init__(self):\n        pass\n\n"
+        "class B:\n    def __init__(self):\n        pass\n")
+    describe_functions(store, FakeLLM())
+    index = VectorIndex(tmp_path / "chroma", embedder=fake_embedder)
+    index.sync(store)
+    pairs = index.candidate_pairs(store, threshold=0.8)
+    names = [{p.a.name, p.b.name} for p in pairs]
+    assert {"total", "cart_sum"} in names
+    assert all("__init__" not in n for n in names)  # constructors are never paired
+    assert all(p.a.language == p.b.language for p in pairs if "c.js" in (p.a.path, p.b.path))
+    assert not any({"total", "unrelated"} == n for n in names)
+
+    pair = next(p for p in pairs if {p.a.name, p.b.name} == {"total", "cart_sum"})
+    store.record_judgment(pair.a, pair.b, DIFFERENT, "kept-apart")
+    assert pair not in index.candidate_pairs(store, threshold=0.8)
+    assert pair in index.candidate_pairs(store, threshold=0.8, include_judged=True)
+
+
+def _pair(store):
+    a, b = list(store)
+    return Pair(a, b, 0.9, "embedding")
+
+
+def test_judge_parses_verdicts(store):
+    add(store, "a.py", "python", "def a(x):\n    return x\n\ndef b(x):\n    return x\n")
+    pair = _pair(store)
+    llm = FakeLLM({frozenset({"a", "b"}): {"verdict": "identical", "keep": "B", "reason": "same"}})
+    j = judge_pair(llm, pair)
+    assert (j.verdict, j.keep.name, j.remove.name, j.error) == (IDENTICAL, "b", "a", None)
+
+    llm = FakeLLM({frozenset({"a", "b"}): {"verdict": "fusable", "keep": "A", "reason": "",
+                                            "fused_code": "def a(x, y=0):\n    return x + y"}})
+    j = judge_pair(llm, pair)
+    assert j.verdict == FUSABLE and j.fused_code.startswith("def a(x, y=0)")
+
+
+@pytest.mark.parametrize("answer", [
+    {"verdict": "maybe"},
+    {"verdict": "fusable", "keep": "A"},
+    {"verdict": "fusable", "keep": "A", "fused_code": "def other(): pass"},
+])
+def test_judge_rejects_bad_answers(store, answer):
+    add(store, "a.py", "python", "def a(x):\n    return x\n\ndef b(x):\n    return x\n")
+    j = judge_pair(FakeLLM({frozenset({"a", "b"}): answer}), _pair(store))
+    assert j.verdict == DIFFERENT and j.error

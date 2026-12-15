@@ -271,3 +271,12 @@ def parser_for(spec: LanguageSpec) -> Parser:
 def supported_languages() -> list[str]:
     return [spec.name for spec in LANGUAGES]
 
+
+
+# Languages whose code can call each other directly; candidate pairs never
+# cross groups, since a Go function cannot replace a Python one.
+_GROUPS = {"javascript": "js", "typescript": "js", "tsx": "js", "c": "c", "cpp": "c"}
+
+
+def language_group(language: str) -> str:
+    return _GROUPS.get(language, language)
