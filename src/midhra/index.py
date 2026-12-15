@@ -1,9 +1,13 @@
 """Steps 3 and 4a: embed descriptions into Chroma and find similar pairs.
 
 The text stays in the function store; this module keeps only vectors, in a
-Chroma collection next to it. Embeddings are computed locally by default
-(Chroma's built-in all-MiniLM-L6-v2 ONNX model, downloaded once, ~80 MB), so
-they cost nothing.
+Chroma collection next to it. Embeddings never go through the LLM API: they
+are computed locally with a Hugging Face model through sentence-transformers
+(downloaded once from the Hub, then cached), so they cost nothing.
+
+Pick the model with ``MIDHRA_EMBED_MODEL`` (or ``--embed-model``); any
+sentence-transformers model on the Hub works. Switching models re-embeds
+everything, since vectors from different models cannot be compared.
 """
 
 from __future__ import annotations
@@ -23,11 +27,24 @@ COLLECTION = "midhra-functions"
 _BATCH = 256
 
 
-def default_embedder() -> Embedder:
-    from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
+DEFAULT_EMBED_MODEL = "BAAI/bge-small-en-v1.5"
 
-    ef = DefaultEmbeddingFunction()
-    return lambda texts: [list(map(float, v)) for v in ef(list(texts))]
+
+def embed_model_name(name: str | None = None) -> str:
+    return name or os.environ.get("MIDHRA_EMBED_MODEL") or DEFAULT_EMBED_MODEL
+
+
+def hf_embedder(model_name: str | None = None) -> Embedder:
+    """A local Hugging Face embedding model (sentence-transformers), normalized vectors."""
+    from sentence_transformers import SentenceTransformer
+
+    model = SentenceTransformer(embed_model_name(model_name))
+
+    def embed(texts: Sequence[str]) -> list[list[float]]:
+        vectors = model.encode(list(texts), normalize_embeddings=True, batch_size=64)
+        return [list(map(float, v)) for v in vectors]
+
+    return embed
 
 
 @dataclass(frozen=True)
@@ -45,19 +62,41 @@ def _desc_hash(fn: FunctionRecord) -> str:
 
 
 class VectorIndex:
-    def __init__(self, path: str | os.PathLike[str], embedder: Embedder | None = None) -> None:
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        embedder: Embedder | None = None,
+        *,
+        model_name: str | None = None,
+    ) -> None:
+        """``embedder`` overrides the Hugging Face model (tests pass a fake one);
+        ``model_name`` names the vectors' model so a change can be detected."""
         import chromadb
 
-        self._client = chromadb.PersistentClient(path=str(path))
-        self._col = self._client.get_or_create_collection(
-            COLLECTION, metadata={"hnsw:space": "cosine"}, embedding_function=None
+        self.model_name = embed_model_name(model_name) if embedder is None else (
+            model_name or "custom"
         )
+        self._client = chromadb.PersistentClient(path=str(path))
+        col = self._client.get_or_create_collection(
+            COLLECTION,
+            metadata={"hnsw:space": "cosine", "embed_model": self.model_name},
+            embedding_function=None,
+        )
+        if (col.metadata or {}).get("embed_model") != self.model_name:
+            # Vectors from another model are not comparable: start over.
+            self._client.delete_collection(COLLECTION)
+            col = self._client.create_collection(
+                COLLECTION,
+                metadata={"hnsw:space": "cosine", "embed_model": self.model_name},
+                embedding_function=None,
+            )
+        self._col = col
         self._embedder = embedder
 
     @property
     def embedder(self) -> Embedder:
         if self._embedder is None:
-            self._embedder = default_embedder()
+            self._embedder = hf_embedder(self.model_name)
         return self._embedder
 
     def __len__(self) -> int:

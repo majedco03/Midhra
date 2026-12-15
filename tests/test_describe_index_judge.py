@@ -90,3 +90,24 @@ def test_judge_rejects_bad_answers(store, answer):
     add(store, "a.py", "python", "def a(x):\n    return x\n\ndef b(x):\n    return x\n")
     j = judge_pair(FakeLLM({frozenset({"a", "b"}): answer}), _pair(store))
     assert j.verdict == DIFFERENT and j.error
+
+
+def test_changing_the_embedding_model_reembeds(store, tmp_path):
+    add(store, "a.py", "python", "def a(x):\n    return x + 1\n")
+    describe_functions(store, FakeLLM())
+    first = VectorIndex(tmp_path / "chroma", embedder=fake_embedder, model_name="m1")
+    assert first.sync(store) == (1, 0)
+    same = VectorIndex(tmp_path / "chroma", embedder=fake_embedder, model_name="m1")
+    assert same.sync(store) == (0, 0)
+    other = VectorIndex(tmp_path / "chroma", embedder=fake_embedder, model_name="m2")
+    assert other.sync(store) == (1, 0)
+
+
+def test_default_model_is_a_local_hf_model(monkeypatch):
+    from midhra.index import DEFAULT_EMBED_MODEL, embed_model_name
+
+    monkeypatch.delenv("MIDHRA_EMBED_MODEL", raising=False)
+    assert embed_model_name() == DEFAULT_EMBED_MODEL == "BAAI/bge-small-en-v1.5"
+    monkeypatch.setenv("MIDHRA_EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+    assert embed_model_name() == "sentence-transformers/all-MiniLM-L6-v2"
+    assert embed_model_name("x/y") == "x/y"

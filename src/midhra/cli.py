@@ -96,7 +96,7 @@ def _llm(args: argparse.Namespace):
 def _index(args: argparse.Namespace):
     from midhra.index import VectorIndex
 
-    return VectorIndex(_db_path(args).parent / "chroma")
+    return VectorIndex(_db_path(args).parent / "chroma", model_name=args.embed_model)
 
 
 def cmd_describe(args: argparse.Namespace) -> int:
@@ -203,6 +203,8 @@ def build_parser() -> argparse.ArgumentParser:
     def with_store(sp: argparse.ArgumentParser) -> argparse.ArgumentParser:
         sp.add_argument("root", nargs="?", default=".", help="codebase root (default: .)")
         sp.add_argument("--db", help=f"store file (default: ROOT/{DEFAULT_DB})")
+        sp.add_argument("--embed-model", help="local Hugging Face embedding model "
+                        "(default: $MIDHRA_EMBED_MODEL or BAAI/bge-small-en-v1.5)")
         return sp
 
     s = with_store(sub.add_parser("scan", help="scan the codebase into the function store"))

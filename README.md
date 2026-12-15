@@ -44,7 +44,7 @@ export MIDHRA_BASE_URL=http://localhost:11434/v1
 export MIDHRA_MODEL=qwen2.5-coder:7b
 ```
 
-Embeddings never use the API: they run locally with Chroma's built-in model (all-MiniLM-L6-v2, downloaded once, about 80 MB).
+Embeddings never go through the API. They run locally with a Hugging Face model through sentence-transformers, `BAAI/bge-small-en-v1.5` by default (downloaded once from the Hub, about 130 MB, then cached). Choose another with `MIDHRA_EMBED_MODEL` or `--embed-model`, e.g. `sentence-transformers/all-MiniLM-L6-v2` (smaller) or `BAAI/bge-base-en-v1.5` (better, slower). Changing the model re-embeds everything.
 
 ## Use
 
