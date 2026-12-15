@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "midhra"
+version = "0.1.0"
+description = "An agent that finds duplicate and near-duplicate functions in a codebase and fuses them."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "tree-sitter>=0.25",
+    "tree-sitter-python>=0.23",
+    "tree-sitter-javascript>=0.23",
+    "tree-sitter-typescript>=0.23",
+    "tree-sitter-java>=0.23",
+    "tree-sitter-go>=0.23",
+    "tree-sitter-rust>=0.23",
+    "tree-sitter-c>=0.23",
+    "tree-sitter-cpp>=0.23",
+    "tree-sitter-c-sharp>=0.23",
+    "tree-sitter-ruby>=0.23",
+    "tree-sitter-php>=0.23",
+    "tree-sitter-kotlin>=1.0",
+    "tree-sitter-swift>=0.7",
+    "tree-sitter-scala>=0.23",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+midhra = "midhra.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/midhra"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
