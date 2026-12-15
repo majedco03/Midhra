@@ -63,39 +63,60 @@ def find_duplicates(
     llm: LLM,
     *,
     threshold: float = 0.85,
-    max_pairs: int = 50,
+    batch_size: int = 50,
+    max_pairs: int | None = None,
     workers: int = 8,
     on_judged: Callable[[Judgment], None] | None = None,
+    on_batch: Callable[[int, int], None] | None = None,
 ) -> Findings:
-    """Judge candidate pairs, reusing verdicts already given.
+    """Judge every candidate pair above ``threshold``, most similar first.
 
-    "different" verdicts and accepted ones are both recorded, so neither is
-    asked again until one of the two functions changes.
+    Pairs are sent to the model ``batch_size`` at a time until none is left;
+    ``max_pairs`` optionally caps how many new pairs one call may judge (a
+    budget guard). Verdicts are recorded, so a pair is judged once until one
+    of its functions changes, and accepted verdicts are reused.
+    ``on_batch(judged_so_far, still_to_judge)`` reports progress.
     """
-    pairs = index.candidate_pairs(store, threshold=threshold)[:max_pairs]
-    findings = Findings(pairs=pairs)
-    fresh: list[Pair] = []
-    reused: dict[int, Judgment] = {}
-    for i, pair in enumerate(pairs):
-        cached = store.judged(pair.a, pair.b)
-        if cached is not None and cached["outcome"] == PROPOSED:
-            reused[i] = _from_cache(pair, cached)
-        else:
-            fresh.append(pair)
-
-    new = iter(judge_pairs(llm, fresh, workers=workers))
-    for i, pair in enumerate(pairs):
-        j = reused.get(i) or next(new)
-        if i not in reused and j.error is None:
-            if j.verdict == DIFFERENT:
-                store.record_judgment(pair.a, pair.b, j.verdict, "kept-apart", j.reason)
-            else:
-                detail = {"keep": j.keep.id, "reason": j.reason, "fused_code": j.fused_code}
-                store.record_judgment(pair.a, pair.b, j.verdict, PROPOSED, json.dumps(detail))
-        findings.judgments.append(j)
-        if on_judged:
-            on_judged(j)
-    return findings
+    findings = Findings()
+    tried: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str]] = set()
+    while True:
+        pairs = index.candidate_pairs(store, threshold=threshold)
+        fresh: list[Pair] = []
+        for pair in pairs:
+            key = (pair.a.id, pair.b.id)
+            cached = store.judged(pair.a, pair.b)
+            if cached is not None and cached["outcome"] == PROPOSED:
+                if key not in seen:
+                    seen.add(key)
+                    j = _from_cache(pair, cached)
+                    findings.pairs.append(pair)
+                    findings.judgments.append(j)
+                    if on_judged:
+                        on_judged(j)
+            elif key not in tried:
+                fresh.append(pair)
+        if max_pairs is not None:
+            fresh = fresh[: max(0, max_pairs - len(tried))]
+        if not fresh:
+            return findings
+        batch = fresh[:batch_size]
+        if on_batch:
+            on_batch(len(tried), len(fresh))
+        for pair, j in zip(batch, judge_pairs(llm, batch, workers=workers)):
+            key = (pair.a.id, pair.b.id)
+            tried.add(key)
+            seen.add(key)
+            if j.error is None:
+                if j.verdict == DIFFERENT:
+                    store.record_judgment(pair.a, pair.b, j.verdict, "kept-apart", j.reason)
+                else:
+                    detail = {"keep": j.keep.id, "reason": j.reason, "fused_code": j.fused_code}
+                    store.record_judgment(pair.a, pair.b, j.verdict, PROPOSED, json.dumps(detail))
+            findings.pairs.append(pair)
+            findings.judgments.append(j)
+            if on_judged:
+                on_judged(j)
 
 
 def _from_cache(pair: Pair, cached: dict[str, str]) -> Judgment:
@@ -138,13 +159,15 @@ def fix(
     threshold: float = 0.85,
     test_command: str | None = None,
     max_rounds: int = 10,
-    max_pairs: int = 50,
+    batch_size: int = 50,
+    max_pairs: int | None = None,
     workers: int = 8,
     confirm: Callable[[Judgment, MergePlan], str] | None = None,
     on_event: Callable[[MergeEvent], None] | None = None,
     on_round: Callable[[int, Findings], None] | None = None,
 ) -> FixReport:
-    """Merge accepted pairs until a round merges nothing.
+    """Judge every pair above the threshold, merge the accepted ones, and repeat
+    on the changed code until a round merges nothing.
 
     ``confirm`` sees each merge before it happens and answers yes, no, all
     (yes to the rest) or quit. Without it every safe merge is applied.
@@ -155,7 +178,8 @@ def fix(
         report.rounds = number
         prepare(store, index, llm, scanner, workers=workers)
         findings = find_duplicates(
-            store, index, llm, threshold=threshold, max_pairs=max_pairs, workers=workers
+            store, index, llm, threshold=threshold, batch_size=batch_size,
+            max_pairs=max_pairs, workers=workers,
         )
         if on_round:
             on_round(number, findings)

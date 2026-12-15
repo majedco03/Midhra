@@ -108,3 +108,22 @@ def test_fix_respects_the_answer(env, answer, merged, stopped):
         # A declined pair is remembered and not offered again.
         assert fix(root, store, index, llm, scanner, threshold=THRESHOLD,
                    confirm=lambda j, plan: YES).merged == 0
+
+
+def test_find_judges_every_pair_in_batches(tmp_path):
+    root = tmp_path / "r"
+    root.mkdir()
+    # Ten copies of the same function: 45 pairs, judged 4 at a time.
+    for i in range(10):
+        (root / f"m{i}.py").write_text(f"def f{i}(x):\n    return x * 2 + 1\n")
+    store = FunctionStore()
+    index = VectorIndex(tmp_path / "chroma", embedder=fake_embedder)
+    llm = FakeLLM()
+    prepare(store, index, llm, Scanner(root, use_gitignore=False))
+    batches = []
+    found = find_duplicates(store, index, llm, threshold=0.5, batch_size=4,
+                            on_batch=lambda done, left: batches.append((done, left)))
+    assert len(found.judgments) == 45
+    assert batches[0] == (0, 45) and len(batches) == 12
+    capped = find_duplicates(store, index, llm, threshold=0.5, batch_size=4, max_pairs=3)
+    assert capped.judgments == []  # all judged already

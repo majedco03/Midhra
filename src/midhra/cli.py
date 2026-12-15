@@ -357,11 +357,15 @@ def cmd_find(args: argparse.Namespace) -> int:
         index = _index(root, cfg)
         _prepare(root, cfg, store, index, llm)
         with _progress() as progress:
-            total = min(len(index.candidate_pairs(store, threshold=cfg.threshold)), args.max_pairs)
-            task = progress.add_task("Comparing similar functions", total=total)
+            task = progress.add_task("Comparing similar functions", total=None)
+
+            def on_batch(done: int, left: int) -> None:
+                progress.update(task, completed=done, total=done + left)
+
             findings = find_duplicates(
-                store, index, llm, threshold=cfg.threshold, max_pairs=args.max_pairs,
-                workers=cfg.workers, on_judged=lambda _j: progress.advance(task),
+                store, index, llm, threshold=cfg.threshold, batch_size=args.batch_size,
+                max_pairs=args.max_pairs, workers=cfg.workers, on_batch=on_batch,
+                on_judged=lambda _j: progress.advance(task),
             )
 
     if not findings.judgments:
@@ -493,7 +497,8 @@ def cmd_fix(args: argparse.Namespace) -> int:
             root, store, index, llm, _scanner(root, cfg),
             threshold=cfg.threshold,
             test_command=None if args.no_tests else cfg.test_command,
-            max_rounds=args.max_rounds, max_pairs=args.max_pairs, workers=cfg.workers,
+            max_rounds=args.max_rounds, batch_size=args.batch_size, max_pairs=args.max_pairs,
+            workers=cfg.workers,
             confirm=confirm, on_event=on_event, on_round=on_round,
         )
 
@@ -637,8 +642,11 @@ def build_parser() -> argparse.ArgumentParser:
     def pair_opts(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--threshold", type=float,
                         help="how similar two functions must be to compare them (default 0.85)")
-        sp.add_argument("--max-pairs", type=int, default=50,
-                        help="most pairs to judge per round (default 50)")
+        sp.add_argument("--batch-size", type=int, default=50,
+                        help="pairs sent to the model at a time (default 50)")
+        sp.add_argument("--max-pairs", type=int, default=None,
+                        help="budget guard: judge at most N new pairs per round "
+                        "(default: all pairs above the threshold)")
 
     s = cmd("init", "set up the model and the test command for this repo", cmd_init)
     s.add_argument("--provider", choices=["openrouter", "ollama", "other"])
