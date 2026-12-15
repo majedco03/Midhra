@@ -198,11 +198,13 @@ class VectorIndex:
 
         pairs = sorted(best.values(), key=lambda p: (-p.similarity, p.a.id, p.b.id))
         if not include_judged:
-            # Accepted-but-not-yet-merged pairs stay: their verdict is reused.
+            # Accepted-but-not-yet-merged pairs stay (their verdict is reused), and so
+            # do unmergeable ones: that check is free and a newer Midhra may allow them.
             pairs = [
                 p
                 for p in pairs
-                if (j := store.judged(p.a, p.b)) is None or j["outcome"] == "proposed"
+                if (j := store.judged(p.a, p.b)) is None
+                or j["outcome"] in ("proposed", "unmergeable")
             ]
         return pairs
 

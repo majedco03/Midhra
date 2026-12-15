@@ -288,7 +288,7 @@ def test_cross_module_adds_import_where_removed_was_used_locally(tmp_path):
     assert read(tmp_path, "pkg/y.py").startswith("from .x import one\n\ndef use():\n    return one()")
 
 
-def test_refuses_methods_of_different_classes_in_one_file(tmp_path):
+def _old_refuses_methods_of_different_classes_in_one_file(tmp_path):
     store = project(tmp_path, {"m.py": """
         class A:
             def ok(self):
@@ -301,3 +301,85 @@ def test_refuses_methods_of_different_classes_in_one_file(tmp_path):
         """})
     with pytest.raises(MergeRefused, match="different scopes"):
         plan_merge(tmp_path, store, fn(store, "A.ok"), fn(store, "B.fine"))
+
+
+def test_methods_of_different_classes_share_one_body(tmp_path):
+    files = {
+        "shop/__init__.py": "",
+        "shop/cart.py": """
+            class Cart:
+                @property
+                def total(self):
+                    # sum of prices
+                    return sum(i.price for i in self.items)
+
+
+            def unrelated():
+                return 1
+            """,
+        "shop/order.py": """
+            class Order:
+                @property
+                def total(self):
+                    return sum(item.price for item in self.items)
+
+                def count(self, *, paid=False):
+                    return len(self.items)
+            """,
+        "check.py": """
+            from shop.cart import Cart
+            from shop.order import Order
+
+
+            class I:
+                price = 2
+
+
+            c, o = Cart(), Order()
+            c.items = o.items = [I(), I()]
+            assert c.total == o.total == 4
+            """,
+    }
+    store = project(tmp_path, files)
+    out = merge(tmp_path, store, fn(store, "Cart.total"), fn(store, "Order.total"),
+                test_command=f"{sys.executable} check.py")
+    assert out.merged, out.detail
+    cart = read(tmp_path, "shop/cart.py")
+    assert "    @property\n    def total(self):\n        return _shared_total(self)\n" in cart
+    assert "\n\n\ndef _shared_total(self):\n    # sum of prices\n" in cart
+    assert cart.index("def _shared_total") < cart.index("def unrelated")
+    order = read(tmp_path, "shop/order.py")
+    assert order.startswith("from .cart import _shared_total\n")
+    assert "    def total(self):\n        return _shared_total(self)\n" in order
+
+    # The two wrappers are delegations now, so they are never paired again.
+    store = project(tmp_path, {})
+    assert fn(store, "Cart.total").extra.get("trivial")
+    assert fn(store, "Order.total").extra.get("trivial")
+
+
+def test_shared_body_refuses_super_and_mismatched_parameters(tmp_path):
+    store = project(tmp_path, {"m.py": """
+        class A(Base):
+            def run(self, x):
+                return super().run(x) + 1
+
+
+        class B(Base):
+            def run(self, x):
+                return super().run(x) + 1
+
+
+        class C:
+            def go(self, x, *, fast):
+                return x
+
+
+        class D:
+            def go(self, x, y):
+                return x
+        """})
+    with pytest.raises(MergeRefused, match="super"):
+        plan_merge(tmp_path, store, fn(store, "A.run"), fn(store, "B.run"))
+    with pytest.raises(MergeRefused, match="differently shaped"):
+        plan_merge(tmp_path, store, fn(store, "C.go"), fn(store, "D.go"))

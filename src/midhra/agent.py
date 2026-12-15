@@ -81,6 +81,7 @@ def find_duplicates(
     """
     findings = Findings()
     tried: set[tuple[str, str]] = set()
+    blocked: set[tuple[str, str]] = set()
     seen: set[tuple[str, str]] = set()
     while True:
         pairs = index.candidate_pairs(store, threshold=threshold)
@@ -96,11 +97,12 @@ def find_duplicates(
                     findings.judgments.append(j)
                     if on_judged:
                         on_judged(j)
-            elif key not in tried:
+            elif key not in tried and key not in blocked:
                 blocker = pair_blocker(store, pair.a, pair.b)
                 if blocker is not None:
                     # The rewrite tool could never apply it: don't pay to judge it.
                     store.record_judgment(pair.a, pair.b, "unjudged", "unmergeable", blocker)
+                    blocked.add(key)
                     findings.skipped += 1
                     continue
                 fresh.append(pair)

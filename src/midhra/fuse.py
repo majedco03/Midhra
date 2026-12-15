@@ -24,6 +24,7 @@ refused with a reason rather than guessed at:
 from __future__ import annotations
 
 import hashlib
+import re
 import subprocess
 import textwrap
 from dataclasses import dataclass, field
@@ -70,6 +71,10 @@ class MergePlan:
     edits: dict[str, list[Edit]] = field(default_factory=dict)
     references: int = 0
     """How many references to the removed function were renamed or re-imported."""
+    helper: str | None = None
+    mode: str = "replace"
+    """``replace`` (delete one, redirect callers) or ``shared-body`` (both stay as
+    wrappers around one helper)."""
 
     def add(self, path: str, edit: Edit) -> None:
         self.edits.setdefault(path, []).append(edit)
@@ -98,6 +103,8 @@ def merge_blocker(store: FunctionStore, keep: FunctionRecord, remove: FunctionRe
         return "the functions are in languages that cannot call each other"
     if (keep.parent is None) != (remove.parent is None) or keep.kind != remove.kind:
         return f"cannot merge a {remove.kind} into a {keep.kind}"
+    if is_shared_body(keep, remove):
+        return None  # both methods stay; no call site changes, so names don't matter
     languages = _GROUP_LANGUAGES.get(group, {remove.language})
     for lang in languages:
         for f in store.find(name=remove.name, language=lang):
@@ -115,6 +122,20 @@ def merge_blocker(store: FunctionStore, keep: FunctionRecord, remove: FunctionRe
     if group == "python" and keep.parent is None:
         return None
     return f"{keep.qualified_name} is not visible from where {remove.qualified_name} is used"
+
+
+def is_shared_body(keep: FunctionRecord, remove: FunctionRecord) -> bool:
+    """Methods of two different classes: merged by sharing one body, not by deleting.
+
+    Callers reach a method through an object of its own class, so neither
+    method can go. Instead the body moves into one module-level helper and
+    both methods become one-line wrappers around it. No call site changes.
+    """
+    return (
+        keep.language == remove.language == "python"
+        and keep.kind == remove.kind == "method"
+        and keep.parent != remove.parent
+    )
 
 
 def pair_blocker(store: FunctionStore, a: FunctionRecord, b: FunctionRecord) -> str | None:
@@ -154,6 +175,9 @@ def plan_merge(
     for fn in (keep, remove):
         if sources[fn.path][fn.start_byte : fn.end_byte].decode("utf-8", "replace") != fn.code:
             raise MergeRefused(f"{fn.qualified_name} is not where the store says it is")
+
+    if is_shared_body(keep, remove):
+        return _plan_shared_body(store, sources, keep, remove, fused_code)
 
     rename = keep.name != remove.name
     namesakes = [
@@ -255,6 +279,154 @@ def plan_merge(
         for a, b in zip(edits, edits[1:]):
             if a.end > b.start:
                 raise MergeRefused(f"overlapping edits in {path}")
+    return plan
+
+
+# -- sharing one body between methods of different classes (Python) ----------
+
+_PARAM_SPLATS = {"list_splat_pattern": "*", "dictionary_splat_pattern": "**"}
+
+
+def _function_node(tree_root: Node, start: int) -> Node:
+    """The function_definition a record points at (its range may include decorators)."""
+    for node in _walk(tree_root):
+        if node.start_byte == start and node.type in ("function_definition", "decorated_definition"):
+            if node.type == "decorated_definition":
+                return node.child_by_field_name("definition")
+            return node
+    raise MergeRefused("could not find the method in its file")
+
+
+def _param_shape(params: Node, data: bytes) -> list[tuple[str, str]]:
+    """[(kind, name)] where kind is positional, keyword, *, ** or a separator."""
+    shape: list[tuple[str, str]] = []
+    keyword_only = False
+    for p in params.named_children:
+        t = p.type
+        if t == "keyword_separator":
+            keyword_only = True
+            shape.append(("sep", "*"))
+            continue
+        if t == "positional_separator":
+            shape.append(("sep", "/"))
+            continue
+        if t in _PARAM_SPLATS:
+            name = p.named_children[0] if p.named_children else None
+            shape.append((_PARAM_SPLATS[t], data[name.start_byte : name.end_byte].decode()))
+            if t == "list_splat_pattern":
+                keyword_only = True
+            continue
+        name_node = p if t == "identifier" else (
+            p.child_by_field_name("name") or (p.named_children[0] if p.named_children else None)
+        )
+        if name_node is None or name_node.type != "identifier":
+            raise MergeRefused(f"unsupported parameter {data[p.start_byte:p.end_byte].decode()!r}")
+        shape.append(("keyword" if keyword_only else "positional",
+                      data[name_node.start_byte : name_node.end_byte].decode()))
+    return shape
+
+
+def _forward(shape: list[tuple[str, str]]) -> str:
+    args = []
+    for kind, name in shape:
+        if kind == "positional":
+            args.append(name)
+        elif kind == "keyword":
+            args.append(f"{name}={name}")
+        elif kind in ("*", "**"):
+            args.append(f"{kind}{name}")
+    return ", ".join(args)
+
+
+def _shared_name(store: FunctionStore, keep: FunctionRecord) -> str:
+    taken = {f.name for f in store.find(path=keep.path)}
+    base = f"_shared_{keep.name.strip('_') or 'method'}"
+    name, n = base, 2
+    while name in taken:
+        name, n = f"{base}_{n}", n + 1
+    return name
+
+
+def _plan_shared_body(
+    store: FunctionStore,
+    sources: dict[str, bytes],
+    keep: FunctionRecord,
+    remove: FunctionRecord,
+    fused_code: str | None,
+) -> MergePlan:
+    from midhra.languages import spec_by_name
+
+    parser = parser_for(spec_by_name("python"))
+    kdata, rdata = sources[keep.path], sources[remove.path]
+    ktree = parser.parse(kdata)
+    rtree = ktree if remove.path == keep.path else parser.parse(rdata)
+    kfn = _function_node(ktree.root_node, keep.start_byte)
+    rfn = _function_node(rtree.root_node, remove.start_byte)
+
+    kshape = _param_shape(kfn.child_by_field_name("parameters"), kdata)
+    rshape = _param_shape(rfn.child_by_field_name("parameters"), rdata)
+    if [k for k, _ in kshape] != [k for k, _ in rshape]:
+        raise MergeRefused("the two methods take differently shaped parameters")
+    if [n for k, n in kshape if k == "keyword"] != [n for k, n in rshape if k == "keyword"]:
+        raise MergeRefused("the two methods take different keyword-only parameters")
+
+    body_src = kdata[kfn.start_byte : kfn.end_byte].decode()
+    for data, fn in ((kdata, kfn), (rdata, rfn)):
+        text = data[fn.start_byte : fn.end_byte].decode()
+        if re.search(r"\bsuper\(\s*\)|\b__class__\b", text):
+            raise MergeRefused("the method uses zero-argument super() or __class__, which only "
+                               "work inside a class body")
+        if re.search(r"\.__[A-Za-z0-9]\w*(?<!__)\b", text):
+            raise MergeRefused("the method uses name-mangled __private attributes")
+
+    helper = _shared_name(store, keep)
+    is_async = any(c.type == "async" for c in kfn.children)
+    source = fused_code if fused_code is not None else body_src
+    name_re = re.compile(rf"^(\s*(?:async\s+)?def\s+){re.escape(keep.name)}\b")
+    if fused_code is None:
+        # The first line was cut at the def keyword: restore its indentation so
+        # dedent sees the block as written.
+        def_line = kdata.rfind(b"\n", 0, kfn.start_byte) + 1
+        source = kdata[def_line : kfn.start_byte].decode() + source
+    lines = textwrap.dedent(source).strip("\n").splitlines()
+    # Drop decorators of the original (they stay on the wrappers).
+    while lines and lines[0].lstrip().startswith("@"):
+        lines.pop(0)
+    if not lines or not name_re.match(lines[0]):
+        raise MergeRefused("could not turn the method into a helper function")
+    lines[0] = name_re.sub(rf"\g<1>{helper}", lines[0], count=1)
+    helper_code = "\n".join(lines) + "\n"
+
+    plan = MergePlan(keep, remove)
+
+    def wrapper(data: bytes, fn: Node, shape) -> bytes:
+        body = fn.child_by_field_name("body")
+        colon = next(c for c in fn.children if c.type == ":")
+        header = data[fn.start_byte : colon.end_byte].decode()
+        line_start = data.rfind(b"\n", 0, body.start_byte) + 1
+        indent = re.match(r"[ \t]*", data[line_start:].decode()).group(0)
+        if body.start_point[0] == fn.start_point[0]:  # one-line def
+            def_line_start = data.rfind(b"\n", 0, fn.start_byte) + 1
+            indent = data[def_line_start : fn.start_byte].decode() + "    "
+        call = f"{helper}({_forward(shape)})"
+        return f"{header}\n{indent}return {'await ' if is_async else ''}{call}".encode()
+
+    plan.add(keep.path, Edit(kfn.start_byte, kfn.end_byte, wrapper(kdata, kfn, kshape)))
+    plan.add(remove.path, Edit(rfn.start_byte, rfn.end_byte, wrapper(rdata, rfn, rshape)))
+
+    # The helper goes right after the top-level statement that holds the kept method.
+    top = kfn
+    while top.parent is not None and top.parent.type != "module":
+        top = top.parent
+    nl = kdata.find(b"\n", top.end_byte)
+    at = len(kdata) if nl == -1 else nl + 1
+    plan.add(keep.path, Edit(at, at, ("\n\n" + helper_code).encode()))
+    if remove.path != keep.path:
+        fake = FunctionRecord(**{**keep.to_dict(), "name": helper})
+        plan.add(remove.path, _python_add_import(rdata, rtree.root_node, remove.path, fake))
+    plan.references = 2
+    plan.mode = "shared-body"
+    plan.helper = helper
     return plan
 
 
@@ -476,6 +648,8 @@ def merge(
         if not ok:
             restore(root, backups)
             return MergeOutcome(False, "tests-failed", output, files)
-    return MergeOutcome(
-        True, "merged", f"{plan.references} reference(s) updated in {len(files)} file(s)", files
-    )
+    if plan.mode == "shared-body":
+        detail = f"both methods now call {plan.helper}"
+    else:
+        detail = f"{plan.references} reference(s) updated in {len(files)} file(s)"
+    return MergeOutcome(True, "merged", detail, files)

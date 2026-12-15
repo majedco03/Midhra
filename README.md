@@ -80,13 +80,15 @@ The LLM decides *whether* two functions merge, and writes the fused function whe
 
 Then it checks every edited file still parses, runs the tests, and restores every file if either fails.
 
+**Methods of different classes** (Python) are merged differently, since callers reach each method through an object of its own class and neither can be deleted. The shared body moves into one module-level helper, `_shared_<name>(self, ...)`, next to the kept class, and both methods become one-line wrappers that call it. No call site changes. It is refused when the body uses zero-argument `super()`, `__class__` or name-mangled `__private` attributes, which only work inside a class body, or when the two methods take differently shaped parameters.
+
 It refuses, with a reason, any merge it cannot do safely:
 
 - **Ambiguous names.** References are found by name, so the removed function's name must be unique among the functions of its language.
-- **Not reachable.** The kept function must be visible wherever the removed one was used: the same file, the same class, the same Go package, or any Python module (imports are rewritten). Cross-module merges in other languages are refused for now.
+- **Not reachable.** The kept function must be visible wherever the removed one was used: the same class, the same file, the same Go package, or any Python module (imports are rewritten). Cross-module merges in other languages are refused for now.
 - **Python module attributes** (`import util; util.removed()`) and **JavaScript shorthand keys** (`{ removed }`), where a rename would change more than the reference.
 
-A refused or failed merge is recorded and not retried until one of the functions changes.
+These rules are also checked before judging, from the store alone, so pairs that could never be rewritten cost no model call. A refused or failed merge is recorded and not retried until one of the functions changes.
 
 ## Supported languages
 

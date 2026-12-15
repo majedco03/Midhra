@@ -421,11 +421,18 @@ def cmd_find(args: argparse.Namespace) -> int:
 def _show_merge(root: Path, j, plan, number: int) -> None:
     from midhra.fuse import preview
 
-    title = (
-        f"[bold]{number}.[/] keep [bold green]{j.keep.qualified_name}[/] "
-        f"[dim]({_where(j.keep)})[/], remove [bold red]{j.remove.qualified_name}[/] "
-        f"[dim]({_where(j.remove)})[/]"
-    )
+    if plan.mode == "shared-body":
+        title = (
+            f"[bold]{number}.[/] share one body: [bold green]{j.keep.qualified_name}[/] "
+            f"[dim]({_where(j.keep)})[/] and [bold green]{j.remove.qualified_name}[/] "
+            f"[dim]({_where(j.remove)})[/]"
+        )
+    else:
+        title = (
+            f"[bold]{number}.[/] keep [bold green]{j.keep.qualified_name}[/] "
+            f"[dim]({_where(j.keep)})[/], remove [bold red]{j.remove.qualified_name}[/] "
+            f"[dim]({_where(j.remove)})[/]"
+        )
     console.print(
         Panel(f"[bold]{j.verdict}[/]: {escape(j.reason)}", title=title, title_align="left",
               border_style="cyan")
@@ -475,7 +482,12 @@ def cmd_fix(args: argparse.Namespace) -> int:
 
     def on_event(event) -> None:
         j = event.judgment
-        name = f"{j.remove.qualified_name} → {j.keep.qualified_name}"
+        from midhra.fuse import is_shared_body
+
+        if is_shared_body(j.keep, j.remove):
+            name = f"{j.remove.qualified_name} + {j.keep.qualified_name}"
+        else:
+            name = f"{j.remove.qualified_name} → {j.keep.qualified_name}"
         if event.outcome == "merged":
             console.print(f"[green]✓ merged[/] {name} [dim]({escape(event.detail)}; {tested})[/]")
         elif event.outcome == "declined":

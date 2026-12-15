@@ -132,10 +132,10 @@ def test_find_judges_every_pair_in_batches(tmp_path):
 def test_unmergeable_pairs_are_never_sent_to_the_model(tmp_path):
     root = tmp_path / "r"
     root.mkdir()
-    # Same method body in two unrelated classes: no safe rewrite exists.
+    # A method and a free function: callers use them differently, no safe rewrite.
     (root / "a.py").write_text(
-        "class A:\n    def ok(self):\n        return self.x is not None and self.y\n\n"
-        "class B:\n    def ok(self):\n        return self.x is not None and self.y\n")
+        "class A:\n    def ok(self, x):\n        return x.a is not None and x.b\n\n"
+        "def ok2(x):\n    return x.a is not None and x.b\n")
     store = FunctionStore()
     index = VectorIndex(tmp_path / "chroma", embedder=fake_embedder)
     llm = FakeLLM()

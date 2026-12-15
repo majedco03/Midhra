@@ -563,6 +563,10 @@ _TRIVIAL_STATEMENTS = frozenset(
         b"end",
     }
 )
+_ARG = rb"\*{0,2}\w+(?:\s*=\s*\w+)?"
+_DELEGATION = re.compile(
+    rb"^return (?:await )?[\w.]+\(\s*(?:" + _ARG + rb"(?:\s*,\s*" + _ARG + rb")*\s*,?)?\s*\)$"
+)
 _DOCSTRING = re.compile(rb'^[rRbBuU]{0,2}("""|\'\'\'|"|\').*?\1\s*', re.S)
 
 
@@ -572,5 +576,6 @@ def _is_trivial(normalized: bytes) -> bool:
         body = body[1:-1].strip()
     if body.startswith(b"=>"):
         body = body[2:].strip()
-    body = _DOCSTRING.sub(b"", body, count=1).strip()
-    return body.rstrip(b";").strip() in _TRIVIAL_STATEMENTS
+    body = _DOCSTRING.sub(b"", body, count=1).strip().rstrip(b";").strip()
+    # A one-line delegation (return helper(a, b)) has nothing of its own to merge.
+    return body in _TRIVIAL_STATEMENTS or _DELEGATION.match(body) is not None

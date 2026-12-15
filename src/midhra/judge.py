@@ -36,7 +36,13 @@ Answer with one JSON object and nothing else:
 - "different": anything else, including when the merge would need callers to change their
   arguments, or when you are not sure. Being wrong here costs nothing; a wrong merge breaks code.
 
-"keep" names the function that survives: prefer the clearer, more general, better placed one."""
+"keep" names the function that survives: prefer the clearer, more general, better placed one.
+
+When A and B are methods of two different classes, neither is deleted: both classes keep their
+method, and the body of "keep" becomes one shared helper that both methods call with their own
+arguments (self included). So "identical" there means the kept body behaves exactly the same when
+called with the other class's instance and arguments (check every attribute and method it uses on
+self exists and means the same on both classes)."""
 
 
 @dataclass(frozen=True)
