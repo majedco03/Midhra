@@ -1,3 +1,4 @@
+import sys
 import subprocess
 import textwrap
 
@@ -45,9 +46,9 @@ def keep_slug(root, llm):
 def test_init_writes_config_and_gitignore(repo, monkeypatch):
     root, _ = repo
     monkeypatch.setenv("OPENROUTER_API_KEY", "x")
-    assert cli.main(["init", "--yes", "--model", "m/x", "--test-cmd", "python check.py"]) == 0
+    assert cli.main(["init", "--yes", "--model", "m/x", "--test-cmd", "py check.py"]) == 0
     cfg = Config.load(root)
-    assert (cfg.model, cfg.test_command) == ("m/x", "python check.py")
+    assert (cfg.model, cfg.test_command) == ("m/x", "py check.py")
     assert cfg.base_url == "https://openrouter.ai/api/v1"
     assert ".midhra/" in (root / ".gitignore").read_text()
     assert ".env" in (root / ".gitignore").read_text()
@@ -56,7 +57,7 @@ def test_init_writes_config_and_gitignore(repo, monkeypatch):
 
 def test_scan_find_fix_status(repo, capsys):
     root, llm = repo
-    cfg = Config(model="m", test_command="python check.py", threshold=0.75)
+    cfg = Config(model="m", test_command=f"{sys.executable} check.py", threshold=0.75)
     cfg.save(root)
     assert cli.main(["scan"]) == 0
     assert "3 functions" in capsys.readouterr().out
@@ -120,7 +121,7 @@ def test_dotenv_formats(tmp_path, monkeypatch):
 
 def test_run_does_everything(repo, capsys):
     root, llm = repo
-    Config(model="m", test_command="python check.py", threshold=0.75).save(root)
+    Config(model="m", test_command=f"{sys.executable} check.py", threshold=0.75).save(root)
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
     subprocess.run(["git", "add", "-A"], cwd=root, check=True)
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"],
