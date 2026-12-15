@@ -49,7 +49,7 @@ Other commands: `midhra list` (functions found), `midhra show <id>` (one functio
 
 `midhra init` asks for this and saves it to `.midhra/config.toml`. Midhra works with any OpenAI-compatible chat API: OpenRouter, OpenAI, Ollama, LM Studio, vLLM and most hosted providers.
 
-- **OpenRouter.** Put `OPENROUTER_API_KEY=sk-or-...` in a `.env` file in the repo (`init` can do it for you and keeps `.env` out of git). Models ending in `:free` cost nothing but are rate limited, so also set `MIDHRA_RPM=15`.
+- **OpenRouter.** Run `midhra key` and paste your key at the hidden prompt. It checks the key with OpenRouter (no tokens spent) and saves it as `OPENROUTER_API_KEY` in the repo's `.env`, readable only by you and ignored by git. `midhra key --check` tests the saved key, `midhra key --remove` deletes it, and `echo $KEY | midhra key --stdin` works in scripts. Models ending in `:free` cost nothing but are rate limited, so also set `MIDHRA_RPM=15`.
 - **Ollama.** Fully local and free: `ollama pull qwen2.5-coder:7b`, then `midhra init --provider ollama`.
 
 API keys only ever come from the environment or `.env`, never from the config file. Environment variables override the config: `MIDHRA_MODEL`, `MIDHRA_BASE_URL`, `MIDHRA_API_KEY` (or `OPENROUTER_API_KEY`, `OPENAI_API_KEY`), `MIDHRA_EMBED_MODEL`, `MIDHRA_TEST_CMD`, `MIDHRA_RPM`. So do flags such as `--model` and `--threshold`.

@@ -66,3 +66,31 @@ def test_talks_to_any_openai_compatible_server():
     assert seen["auth"] == "Bearer secret"
     assert seen["body"]["model"] == "local-model"
     assert [m["role"] for m in seen["body"]["messages"]] == ["system", "user"]
+
+
+def test_check_key_against_a_server(monkeypatch):
+    from midhra.keys import check_key
+
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            ok = self.headers.get("Authorization") == "Bearer good"
+            self.send_response(200 if ok else 401)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"data": []}')
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}/v1"
+    try:
+        assert check_key("good", base, skip_local=False)[0] is True
+        assert check_key("bad", base, skip_local=False)[0] is False
+    finally:
+        server.shutdown()
+    assert check_key("x", "http://localhost:11434/v1")[0] is None

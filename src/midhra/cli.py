@@ -3,6 +3,7 @@
 Five commands cover normal use, run from the repo you want to clean up:
 
     midhra init      set up the model and the test command, once per repo
+    midhra key       add or check your API key
     midhra scan      find every function and describe it
     midhra find      list duplicate functions (changes nothing)
     midhra fix       merge duplicates, showing each change and asking first
@@ -90,8 +91,7 @@ def _llm(cfg: Config):
     )
     if "localhost" not in (settings.base_url or "") and not settings.api_key:
         raise CliError(
-            "No API key found. Put [bold]OPENROUTER_API_KEY=...[/] (or MIDHRA_API_KEY) in a "
-            ".env file in this repo, or export it."
+            "No API key found. Add one with [bold]midhra key[/]."
         )
     try:
         return OpenAICompatibleLLM(settings)
@@ -181,7 +181,88 @@ def _guess_test_command(root: Path) -> str | None:
     return None
 
 
+def _odd_key_names(root: Path) -> list[str]:
+    """Variables in .env that look like an API key but under a name Midhra doesn't read."""
+    from midhra.keys import KEY_VARS
+
+    path = root / ".env"
+    if not path.is_file():
+        return []
+    names = []
+    for line in path.read_text().splitlines():
+        name = line.split("=", 1)[0].replace("export ", "").strip() if "=" in line else ""
+        if name and name not in KEY_VARS and any(w in name.lower() for w in ("api", "key", "token")):
+            names.append(name)
+    return names
+
+
+def _key_flow(root: Path, cfg: Config, *, interactive: bool, key: str | None = None) -> bool:
+    """Get a key (argument, a misnamed .env entry, or a hidden prompt), check it, save it."""
+    from midhra.keys import check_key, env_var_for, mask, save_key
+
+    var = env_var_for(cfg.base_url)
+    if key is None and interactive:
+        for name in _odd_key_names(root):
+            value = os.environ.get(name, "")
+            if value and Confirm.ask(
+                f"Your .env has [bold]{name}[/] ({mask(value)}). Use it as your API key?",
+                default=True,
+            ):
+                key = value
+                break
+    if key is None:
+        if not interactive:
+            raise CliError("No key given. Run [bold]midhra key[/] in a terminal, or pipe it in "
+                           "with [bold]midhra key --stdin[/].")
+        if "openrouter.ai" in (cfg.base_url or "openrouter.ai"):
+            console.print("Get a key at [link=https://openrouter.ai/keys]openrouter.ai/keys[/].")
+        key = Prompt.ask("Paste your API key [dim](hidden)[/]", password=True).strip()
+    if not key:
+        raise CliError("No key entered.")
+
+    with err.status("Checking the key with the provider…"):
+        ok, info = check_key(key, cfg.base_url)
+    if ok is False:
+        console.print(f"[red]✗[/] {info}. Nothing was saved.")
+        return False
+    path = save_key(root, var, key)
+    status = "[green]✓ key works[/]" if ok else f"[yellow]! not checked[/] ({escape(info)})"
+    console.print(f"{status}{f' [dim]({escape(info)})[/]' if ok and info else ''}")
+    console.print(
+        f"[green]✓[/] Saved {mask(key)} as [bold]{var}[/] in {path.name} "
+        "[dim](only you can read it, and git ignores it)[/]"
+    )
+    return True
+
+
 # -- commands ----------------------------------------------------------------
+
+
+def cmd_key(args: argparse.Namespace) -> int:
+    from midhra.keys import check_key, current_key, mask, remove_key
+
+    root = _root(args)
+    cfg = _config(args)
+    if args.remove:
+        removed = remove_key(root)
+        console.print(f"[green]✓[/] Removed {', '.join(removed)} from .env" if removed
+                      else "No key in .env.")
+        return 0
+    if args.check:
+        found = current_key()
+        if found is None:
+            raise CliError("No API key found. Add one with [bold]midhra key[/].")
+        var, value = found
+        with err.status("Checking the key with the provider…"):
+            ok, info = check_key(value, cfg.base_url)
+        label = {True: "[green]✓ works[/]", False: "[red]✗ rejected[/]",
+                 None: "[yellow]! could not check[/]"}[ok]
+        console.print(f"{var} {mask(value)}: {label}{f' ({escape(info)})' if info else ''}")
+        return 1 if ok is False else 0
+    key = sys.stdin.readline().strip() if args.stdin else None
+    return 0 if _key_flow(root, cfg, interactive=sys.stdin.isatty() and not args.stdin,
+                          key=key) else 1
+
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -210,15 +291,10 @@ def cmd_init(args: argparse.Namespace) -> int:
     if provider != "ollama" and "localhost" not in (cfg.base_url or ""):
         if any(os.environ.get(v) for v in KEY_VARS):
             console.print("[green]✓[/] API key found")
-        elif interactive and Confirm.ask(
-            "No API key found. Save one to .env now? (.env is kept out of git)", default=True
-        ):
-            key = Prompt.ask("API key", password=True)
-            with open(root / ".env", "a") as fh:
-                fh.write(f"\nOPENROUTER_API_KEY={key}\n")
-            load_dotenv(root / ".env")
+        elif interactive:
+            _key_flow(root, cfg, interactive=True)
         else:
-            console.print("[yellow]![/] Add [bold]OPENROUTER_API_KEY=...[/] to .env before scanning.")
+            console.print("[yellow]![/] No API key yet. Add one with [bold]midhra key[/].")
 
     guess = _guess_test_command(root)
     if args.test_cmd:
@@ -597,6 +673,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--allow-dirty", action="store_true", help="run with uncommitted changes")
     s.add_argument("--max-rounds", type=int, default=10, help="stop after N rounds (default 10)")
     model_opts(s)
+
+    s = cmd("key", "add or check your API key (saved privately in .env)", cmd_key)
+    s.add_argument("--check", action="store_true", help="check the saved key works")
+    s.add_argument("--remove", action="store_true", help="delete the key from .env")
+    s.add_argument("--stdin", action="store_true", help="read the key from standard input")
+    s.add_argument("--base-url", help="the provider's API URL (default: from midhra init)")
 
     cmd("status", "show settings and what Midhra knows about this repo", cmd_status)
 

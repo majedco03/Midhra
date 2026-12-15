@@ -142,3 +142,49 @@ def test_run_without_setup_explains(repo, capsys, monkeypatch):
     monkeypatch.delenv("MIDHRA_MODEL", raising=False)
     assert cli.main(["run", "--yes"]) == 2
     assert "midhra init" in capsys.readouterr().err
+
+
+def test_key_saves_checks_and_removes(repo, monkeypatch, capsys):
+    import io
+    import os
+    import stat
+
+    from midhra import keys
+
+    root, _ = repo
+    for var in keys.KEY_VARS:
+        monkeypatch.delenv(var, raising=False)
+    (root / ".env").write_text("OTHER=1\nOPENROUTER_API_KEY=old\n")
+    checked = []
+
+    def fake_check(key, base_url, timeout=15.0):
+        checked.append(key)
+        return (key != "bad-key-123456", "free tier" if key != "bad-key-123456" else "rejected")
+
+    monkeypatch.setattr(keys, "check_key", fake_check)
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("bad-key-123456\n"))
+    assert cli.main(["key", "--stdin"]) == 1
+    assert "OPENROUTER_API_KEY=old" in (root / ".env").read_text()  # nothing saved
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("sk-or-v1-abcdef123456\n"))
+    assert cli.main(["key", "--stdin"]) == 0
+    out = capsys.readouterr().out
+    assert "sk-or-v1-abcdef123456" not in out and "sk-or-…3456" in out
+    env = (root / ".env").read_text()
+    assert env == "OTHER=1\nOPENROUTER_API_KEY=sk-or-v1-abcdef123456\n"
+    assert stat.S_IMODE(os.stat(root / ".env").st_mode) == 0o600
+    assert ".env" in (root / ".gitignore").read_text()
+
+    assert cli.main(["key", "--check"]) == 0
+    assert "works" in capsys.readouterr().out
+
+    assert cli.main(["key", "--remove"]) == 0
+    assert (root / ".env").read_text() == "OTHER=1\n"
+
+
+def test_mask():
+    from midhra.keys import mask
+
+    assert mask("sk-or-v1-abcdef123456") == "sk-or-…3456"
+    assert mask("short") == "•••••"
