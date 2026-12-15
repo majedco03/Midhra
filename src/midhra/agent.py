@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from midhra.describe import DescribeResult, describe_functions
-from midhra.fuse import MergePlan, MergeRefused, merge, plan_merge
+from midhra.fuse import MergePlan, MergeRefused, merge, pair_blocker, plan_merge
 from midhra.index import Pair, VectorIndex
 from midhra.judge import DIFFERENT, Judgment, judge_pairs
 from midhra.llm import LLM
@@ -51,6 +51,8 @@ class Findings:
     pairs: list[Pair] = field(default_factory=list)
     judgments: list[Judgment] = field(default_factory=list)
     """One per pair judged, in pair order (new and reused)."""
+    skipped: int = 0
+    """Pairs not sent to the model because the rewrite tool could never merge them."""
 
     @property
     def accepted(self) -> list[Judgment]:
@@ -95,6 +97,12 @@ def find_duplicates(
                     if on_judged:
                         on_judged(j)
             elif key not in tried:
+                blocker = pair_blocker(store, pair.a, pair.b)
+                if blocker is not None:
+                    # The rewrite tool could never apply it: don't pay to judge it.
+                    store.record_judgment(pair.a, pair.b, "unjudged", "unmergeable", blocker)
+                    findings.skipped += 1
+                    continue
                 fresh.append(pair)
         if max_pairs is not None:
             fresh = fresh[: max(0, max_pairs - len(tried))]

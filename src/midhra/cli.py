@@ -369,7 +369,9 @@ def cmd_find(args: argparse.Namespace) -> int:
             )
 
     if not findings.judgments:
-        console.print(f"[green]✓[/] No similar functions above {cfg.threshold} similarity.")
+        extra = (f" ({findings.skipped} similar pairs can't be rewritten safely, so they were "
+                 "skipped)") if findings.skipped else ""
+        console.print(f"[green]✓[/] Nothing to merge above {cfg.threshold} similarity.{extra}")
         return 0
 
     table = Table(title="Similar functions", title_justify="left", expand=True)
@@ -405,6 +407,9 @@ def cmd_find(args: argparse.Namespace) -> int:
     summary = f"[bold]{accepted}[/] can be merged, {different} are different"
     if errors:
         summary += f", {errors} could not be judged (retried next run)"
+    if findings.skipped:
+        summary += (f", {findings.skipped} skipped without a model call because they "
+                    "could not be rewritten safely")
     if different and not args.all:
         summary += " [dim](--all shows every pair)[/]"
     console.print(summary + ".")
@@ -568,7 +573,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     labels = {
         "merged": "merged", "proposed": "ready to merge", "kept-apart": "different", "declined": "skipped by you",
         "refused": "not safe to rewrite", "tests-failed": "failed the tests",
-        "syntax-error": "broke the syntax",
+        "syntax-error": "broke the syntax", "unmergeable": "can't be rewritten safely",
     }
     outcomes: dict[str, int] = {}
     for j in judgments:

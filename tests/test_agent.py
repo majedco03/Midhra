@@ -127,3 +127,21 @@ def test_find_judges_every_pair_in_batches(tmp_path):
     assert batches[0] == (0, 45) and len(batches) == 12
     capped = find_duplicates(store, index, llm, threshold=0.5, batch_size=4, max_pairs=3)
     assert capped.judgments == []  # all judged already
+
+
+def test_unmergeable_pairs_are_never_sent_to_the_model(tmp_path):
+    root = tmp_path / "r"
+    root.mkdir()
+    # Same method body in two unrelated classes: no safe rewrite exists.
+    (root / "a.py").write_text(
+        "class A:\n    def ok(self):\n        return self.x is not None and self.y\n\n"
+        "class B:\n    def ok(self):\n        return self.x is not None and self.y\n")
+    store = FunctionStore()
+    index = VectorIndex(tmp_path / "chroma", embedder=fake_embedder)
+    llm = FakeLLM()
+    prepare(store, index, llm, Scanner(root, use_gitignore=False))
+    calls = len(llm.calls)
+    found = find_duplicates(store, index, llm, threshold=0.5)
+    assert (found.judgments, found.skipped) == ([], 1)
+    assert len(llm.calls) == calls
+    assert [j["outcome"] for j in store.judgments()] == ["unmergeable"]

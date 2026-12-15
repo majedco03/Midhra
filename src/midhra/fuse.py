@@ -87,6 +87,45 @@ class MergeOutcome:
 # -- planning ---------------------------------------------------------------
 
 
+def merge_blocker(store: FunctionStore, keep: FunctionRecord, remove: FunctionRecord) -> str | None:
+    """Why :func:`plan_merge` would refuse this merge, judging from the store alone.
+
+    Cheap (no file reads), so candidate pairs that could never be rewritten
+    are dropped before anyone pays for a model call. ``None`` means it may work.
+    """
+    group = language_group(remove.language)
+    if group != language_group(keep.language):
+        return "the functions are in languages that cannot call each other"
+    if (keep.parent is None) != (remove.parent is None) or keep.kind != remove.kind:
+        return f"cannot merge a {remove.kind} into a {keep.kind}"
+    languages = _GROUP_LANGUAGES.get(group, {remove.language})
+    for lang in languages:
+        for f in store.find(name=remove.name, language=lang):
+            if f.name == remove.name and f.id not in (remove.id, keep.id):
+                return f"other functions are also named {remove.name!r}"
+    if keep.parent is not None:
+        # Methods (and nested functions) are only reachable inside their own scope.
+        if keep.parent == remove.parent:
+            return None
+        return f"{keep.qualified_name} and {remove.qualified_name} belong to different scopes"
+    if keep.path == remove.path:
+        return None
+    if group == "go" and PurePosixPath(keep.path).parent == PurePosixPath(remove.path).parent:
+        return None
+    if group == "python" and keep.parent is None:
+        return None
+    return f"{keep.qualified_name} is not visible from where {remove.qualified_name} is used"
+
+
+def pair_blocker(store: FunctionStore, a: FunctionRecord, b: FunctionRecord) -> str | None:
+    """None if at least one merge direction may work, else the reason neither can."""
+    first = merge_blocker(store, a, b)
+    if first is None or merge_blocker(store, b, a) is None:
+        return None
+    return first
+
+
+
 def plan_merge(
     root: str | Path,
     store: FunctionStore,
@@ -130,10 +169,15 @@ def plan_merge(
         )
 
     cross_module = False
-    if keep.path == remove.path:
+    if keep.parent is not None:
+        # Same class (a C++ method defined out of line, a C# partial class...) or
+        # same enclosing function; methods of two different classes never merge.
+        if keep.parent != remove.parent:
+            raise MergeRefused(
+                f"{keep.qualified_name} and {remove.qualified_name} belong to different scopes"
+            )
+    elif keep.path == remove.path:
         pass
-    elif keep.parent is not None and keep.parent == remove.parent:
-        pass  # same class, e.g. a C++ method defined out of line or a C# partial class
     elif group == "go" and PurePosixPath(keep.path).parent == PurePosixPath(remove.path).parent:
         pass  # same package
     elif group == "python" and keep.parent is None:

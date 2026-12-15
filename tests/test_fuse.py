@@ -286,3 +286,18 @@ def test_cross_module_adds_import_where_removed_was_used_locally(tmp_path):
     )
     assert merge(tmp_path, store := project(tmp_path, {}), fn(store, "one"), fn(store, "uno")).merged
     assert read(tmp_path, "pkg/y.py").startswith("from .x import one\n\ndef use():\n    return one()")
+
+
+def test_refuses_methods_of_different_classes_in_one_file(tmp_path):
+    store = project(tmp_path, {"m.py": """
+        class A:
+            def ok(self):
+                return 1
+
+
+        class B:
+            def fine(self):
+                return 1
+        """})
+    with pytest.raises(MergeRefused, match="different scopes"):
+        plan_merge(tmp_path, store, fn(store, "A.ok"), fn(store, "B.fine"))
