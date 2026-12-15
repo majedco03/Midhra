@@ -116,3 +116,29 @@ def test_dotenv_formats(tmp_path, monkeypatch):
     import os
     assert (os.environ["A1"], os.environ["A2"], os.environ["A3"], os.environ["A4"]) == (
         "spaced", "quoted", "v", "kept")
+
+
+def test_run_does_everything(repo, capsys):
+    root, llm = repo
+    Config(model="m", test_command="python check.py", threshold=0.75).save(root)
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"],
+                   cwd=root, check=True)
+    assert cli.main(["run", "--dry-run"]) == 0
+    keep_slug(root, llm)
+    assert cli.main(["run", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "1 can be merged" in out and "Merging" not in out
+    assert "make_slug" in (root / "b.py").read_text()
+
+    assert cli.main(["run", "--yes"]) == 0
+    out = capsys.readouterr().out
+    assert "1/2" in out and "2/2" in out and "1 merge(s) applied" in out
+    assert "make_slug" not in (root / "b.py").read_text()
+
+
+def test_run_without_setup_explains(repo, capsys, monkeypatch):
+    monkeypatch.delenv("MIDHRA_MODEL", raising=False)
+    assert cli.main(["run", "--yes"]) == 2
+    assert "midhra init" in capsys.readouterr().err

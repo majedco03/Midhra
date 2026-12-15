@@ -7,6 +7,8 @@ Five commands cover normal use, run from the repo you want to clean up:
     midhra find      list duplicate functions (changes nothing)
     midhra fix       merge duplicates, showing each change and asking first
     midhra status    what Midhra knows about this repo
+
+or all of it in one go: ``midhra run``.
 """
 
 from __future__ import annotations
@@ -158,7 +160,9 @@ def _git_dirty(root: Path) -> bool:
         ).stdout
     except (OSError, subprocess.CalledProcessError):
         return False
-    return bool(out.strip())
+    # midhra init may have added its entries to .gitignore; that alone is fine.
+    changed = [line[3:] for line in out.splitlines() if line.strip()]
+    return any(path != ".gitignore" for path in changed)
 
 
 def _guess_test_command(root: Path) -> str | None:
@@ -431,6 +435,40 @@ def cmd_fix(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_run(args: argparse.Namespace) -> int:
+    """Everything at once: set up if needed, scan, find, then fix."""
+    root = _root(args)
+    cfg = _config(args)
+    if not cfg.model or (not cfg.test_command and not args.no_tests and not args.dry_run):
+        if args.yes or not sys.stdin.isatty():
+            missing = "a model" if not cfg.model else "a test command"
+            raise CliError(
+                f"This repo has no {missing} yet. Run [bold]midhra init[/] once, or pass "
+                "--model / --test-cmd."
+            )
+        console.print("First run in this repo, so let's set it up.\n")
+        init_args = argparse.Namespace(
+            root=args.root, yes=False, provider=None, model=args.model, base_url=args.base_url,
+            embed_model=args.embed_model, test_cmd=args.test_command,
+        )
+        cmd_init(init_args)
+        console.print()
+    if not args.dry_run and _git_dirty(root) and not args.allow_dirty:
+        raise CliError(
+            "This repo has uncommitted changes. Commit or stash them first, so Midhra's "
+            "changes are one clean diff to review (or pass --allow-dirty or --dry-run)."
+        )
+    console.print(Panel.fit("[bold]1/2[/] Scanning, describing and comparing functions",
+                            border_style="cyan"))
+    find_args = argparse.Namespace(**{**vars(args), "all": False})
+    cmd_find(find_args)
+    if args.dry_run:
+        return 0
+    console.print()
+    console.print(Panel.fit("[bold]2/2[/] Merging duplicates", border_style="cyan"))
+    return cmd_fix(args)
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     root = _root(args)
     cfg = _config(args)
@@ -501,7 +539,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="midhra",
         description="Find functions that do the same thing, and merge them.",
-        epilog="Start with: midhra init, then midhra scan, midhra find, midhra fix.",
+        epilog="Quickest start: midhra run (it sets itself up the first time). "
+        "Step by step: midhra init, scan, find, fix.",
     )
     p.add_argument("--version", action="version", version=f"midhra {__version__}")
     sub = p.add_subparsers(dest="command", metavar="<command>")
@@ -544,6 +583,16 @@ def build_parser() -> argparse.ArgumentParser:
     pair_opts(s)
     s.add_argument("--test-cmd", dest="test_command", help="override the test command")
     s.add_argument("-y", "--yes", action="store_true", help="apply every safe merge without asking")
+    s.add_argument("--no-tests", action="store_true", help="merge without running tests")
+    s.add_argument("--allow-dirty", action="store_true", help="run with uncommitted changes")
+    s.add_argument("--max-rounds", type=int, default=10, help="stop after N rounds (default 10)")
+    model_opts(s)
+
+    s = cmd("run", "do everything at once: set up if needed, scan, find and fix", cmd_run)
+    pair_opts(s)
+    s.add_argument("--test-cmd", dest="test_command", help="override the test command")
+    s.add_argument("-y", "--yes", action="store_true", help="apply every safe merge without asking")
+    s.add_argument("--dry-run", action="store_true", help="stop after listing duplicates")
     s.add_argument("--no-tests", action="store_true", help="merge without running tests")
     s.add_argument("--allow-dirty", action="store_true", help="run with uncommitted changes")
     s.add_argument("--max-rounds", type=int, default=10, help="stop after N rounds (default 10)")

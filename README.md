@@ -23,7 +23,15 @@ Python 3.10 or newer.
 
 ## Quick start
 
-Run these from the repo you want to clean up:
+From the repo you want to clean up, one command does everything:
+
+```sh
+midhra run            # sets itself up the first time, then scans, lists duplicates and fixes them
+midhra run --dry-run  # stop after listing duplicates
+midhra run --yes      # apply every safe merge without asking
+```
+
+Or step by step:
 
 ```sh
 midhra init     # pick a model provider and the command that runs your tests
