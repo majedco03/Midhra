@@ -490,6 +490,7 @@ class _Extractor:
 
         code_bytes = self.src[outer.start_byte : outer.end_byte]
         body = self._body(node)
+        normalized = self._normalized(body or node)
         if body is not None:
             # Stop before comments that sit between the header and the body.
             cut = body.start_byte
@@ -518,12 +519,13 @@ class _Extractor:
                 code=code_bytes.decode("utf-8", "replace"),
                 parent=parent,
                 content_hash=hashlib.sha256(code_bytes).hexdigest(),
-                body_hash=self._body_hash(body or node),
+                body_hash=hashlib.sha256(normalized).hexdigest(),
+                extra={"trivial": True} if _is_trivial(normalized) else {},
             )
         )
 
-    def _body_hash(self, node: Node) -> str:
-        """Hash of the node's text with comments removed and whitespace collapsed."""
+    def _normalized(self, node: Node) -> bytes:
+        """The node's text with comments removed and whitespace collapsed."""
         cuts: list[tuple[int, int]] = []
         stack = [node]
         while stack:
@@ -539,5 +541,36 @@ class _Extractor:
             pieces.append(self.src[pos:start])
             pos = max(pos, end)
         pieces.append(self.src[pos : node.end_byte])
-        normalized = _WS.sub(b" ", b" ".join(pieces)).strip()
-        return hashlib.sha256(normalized).hexdigest()
+        return _WS.sub(b" ", b" ".join(pieces)).strip()
+
+
+# Bodies that do nothing: stubs, overload signatures, protocol and abstract
+# methods. They all look alike, but merging them means nothing.
+_TRIVIAL_STATEMENTS = frozenset(
+    {
+        b"",
+        b"...",
+        b"pass",
+        b"return",
+        b"return None",
+        b"return null",
+        b"raise NotImplementedError",
+        b"raise NotImplementedError()",
+        b"throw new Error()",
+        b"unimplemented!()",
+        b"todo!()",
+        b"nil",
+        b"end",
+    }
+)
+_DOCSTRING = re.compile(rb'^[rRbBuU]{0,2}("""|\'\'\'|"|\').*?\1\s*', re.S)
+
+
+def _is_trivial(normalized: bytes) -> bool:
+    body = normalized.strip()
+    if body.startswith(b"{") and body.endswith(b"}"):
+        body = body[1:-1].strip()
+    if body.startswith(b"=>"):
+        body = body[2:].strip()
+    body = _DOCSTRING.sub(b"", body, count=1).strip()
+    return body.rstrip(b";").strip() in _TRIVIAL_STATEMENTS

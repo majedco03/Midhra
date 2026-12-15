@@ -16,56 +16,39 @@ Only the project's own source is in scope: dependencies, vendored and generated 
 ## Install
 
 ```sh
-pip install -e '.[dev]'
+pip install -e .            # or pip install -e '.[dev]' for the tests
 ```
 
 Python 3.10 or newer.
 
-## Choose a model
+## Quick start
 
-Midhra talks to any OpenAI-compatible chat API, so it works with OpenRouter, OpenAI, Ollama, LM Studio, vLLM and most hosted providers. Configure it with environment variables (or `--model`, `--base-url` flags):
-
-| Variable | Meaning | Default |
-| --- | --- | --- |
-| `MIDHRA_MODEL` | model id | required |
-| `MIDHRA_BASE_URL` | API base URL | `https://openrouter.ai/api/v1` |
-| `MIDHRA_API_KEY` | API key (`OPENROUTER_API_KEY` and `OPENAI_API_KEY` also work) | none |
-| `MIDHRA_RPM` | client-side requests-per-minute cap, for free tiers | none |
+Run these from the repo you want to clean up:
 
 ```sh
-# OpenRouter (a ":free" model costs nothing but is rate limited)
-export OPENROUTER_API_KEY=sk-or-...
-export MIDHRA_MODEL=qwen/qwen-2.5-coder-32b-instruct
-export MIDHRA_RPM=20   # only needed on a :free model
-
-# Ollama, fully local and free
-ollama pull qwen2.5-coder:7b
-export MIDHRA_BASE_URL=http://localhost:11434/v1
-export MIDHRA_MODEL=qwen2.5-coder:7b
+midhra init     # pick a model provider and the command that runs your tests
+midhra scan     # find every function and describe it
+midhra find     # list duplicate functions; changes nothing
+midhra fix      # merge them: shows each diff and asks before applying
+midhra status   # settings and progress
 ```
+
+`midhra fix` runs your tests after every merge and puts every file back if they fail. It won't start with uncommitted changes, so whatever it does is one `git diff` to review before you commit. At each merge you answer **y**es, **n**o, **a**ll remaining, or **q**uit. `--yes` applies every safe merge without asking.
+
+Other commands: `midhra list` (functions found), `midhra show <id>` (one function with its description), `midhra languages`. Every command has `--help`.
+
+## Choose a model
+
+`midhra init` asks for this and saves it to `.midhra/config.toml`. Midhra works with any OpenAI-compatible chat API: OpenRouter, OpenAI, Ollama, LM Studio, vLLM and most hosted providers.
+
+- **OpenRouter.** Put `OPENROUTER_API_KEY=sk-or-...` in a `.env` file in the repo (`init` can do it for you and keeps `.env` out of git). Models ending in `:free` cost nothing but are rate limited, so also set `MIDHRA_RPM=15`.
+- **Ollama.** Fully local and free: `ollama pull qwen2.5-coder:7b`, then `midhra init --provider ollama`.
+
+API keys only ever come from the environment or `.env`, never from the config file. Environment variables override the config: `MIDHRA_MODEL`, `MIDHRA_BASE_URL`, `MIDHRA_API_KEY` (or `OPENROUTER_API_KEY`, `OPENAI_API_KEY`), `MIDHRA_EMBED_MODEL`, `MIDHRA_TEST_CMD`, `MIDHRA_RPM`. So do flags such as `--model` and `--threshold`.
 
 Embeddings never go through the API. They run locally with a Hugging Face model through sentence-transformers, `BAAI/bge-small-en-v1.5` by default (downloaded once from the Hub, about 130 MB, then cached). Choose another with `MIDHRA_EMBED_MODEL` or `--embed-model`, e.g. `sentence-transformers/all-MiniLM-L6-v2` (smaller) or `BAAI/bge-base-en-v1.5` (better, slower). Changing the model re-embeds everything.
 
-## Use
-
-```sh
-midhra run path/to/repo                    # dry run: report what would be merged
-midhra run path/to/repo --apply --test-cmd "pytest -q"
-```
-
-`--apply` merges each accepted pair, runs the test command, and rolls the change back if the tests fail. It refuses to start with uncommitted changes in the repo, so every run is one `git diff` to review. Useful options: `--threshold` (cosine similarity, default 0.85), `--max-pairs` (per round), `--max-rounds`, `--workers` (parallel LLM calls).
-
-Each step can also run on its own:
-
-```sh
-midhra scan path/to/repo          # step 1, writes path/to/repo/.midhra/
-midhra describe path/to/repo      # step 2
-midhra embed path/to/repo         # step 3
-midhra pairs path/to/repo         # candidate pairs above the threshold
-midhra stats | list | show <id> | duplicates | languages
-```
-
-All state lives in `.midhra/` next to the code (add it to `.gitignore`): the function store (SQLite) and the vector index (Chroma). Everything is incremental: unchanged files are not rescanned, unchanged functions keep their descriptions and vectors, and a pair that was judged is not judged again unless one of its functions changes.
+All state lives in `.midhra/` in the repo: settings, the function store (SQLite) and the vector index (Chroma). Everything is incremental: unchanged files are not rescanned, unchanged functions keep their descriptions and vectors, and a pair is judged once unless one of its functions changes. Functions with empty bodies (stubs, `@overload` signatures, abstract and protocol methods) are never paired.
 
 From Python:
 

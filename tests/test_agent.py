@@ -1,8 +1,10 @@
 import sys
 import textwrap
 
+import pytest
+
 from fakes import FakeLLM, fake_embedder
-from midhra.agent import run
+from midhra.agent import ALL, NO, QUIT, YES, find_duplicates, fix, prepare
 from midhra.index import VectorIndex
 from midhra.scanner import Scanner
 from midhra.store import FunctionStore
@@ -34,9 +36,11 @@ FILES = {
         assert page_url("Hello World") == "/p/hello-world"
         """,
 }
+THRESHOLD = 0.75
 
 
-def setup(tmp_path):
+@pytest.fixture
+def env(tmp_path):
     root = tmp_path / "repo"
     for path, code in FILES.items():
         p = root / path
@@ -44,49 +48,63 @@ def setup(tmp_path):
         p.write_text(textwrap.dedent(code).lstrip("\n"))
     store = FunctionStore(tmp_path / "s.db")
     index = VectorIndex(tmp_path / "chroma", embedder=fake_embedder)
-    llm = FakeLLM({
-        frozenset({"slugify", "make_slug"}): {
-            "verdict": "identical", "keep": "A" , "reason": "same slug logic",
-        },
-    })
-    return root, store, index, llm
-
-
-def _keep_slugify(llm, store):
+    scanner = Scanner(root, use_gitignore=False)
+    llm = FakeLLM({frozenset({"slugify", "make_slug"}): {
+        "verdict": "identical", "keep": "A", "reason": "same slug logic"}})
+    scanner.scan(store)
     # The fake answers "keep A"; make sure A is slugify whatever the id order.
     a = min((f for f in store if f.name in ("slugify", "make_slug")), key=lambda f: f.id)
     if a.name != "slugify":
         llm.verdicts[frozenset({"slugify", "make_slug"})]["keep"] = "B"
+    yield root, store, index, scanner, llm
+    store.close()
 
 
-def test_dry_run_changes_nothing(tmp_path):
-    root, store, index, llm = setup(tmp_path)
-    Scanner(root, use_gitignore=False).scan(store)
-    before = {p: (root / p).read_text() for p in FILES}
-    report = run(root, store, index, llm, scanner=Scanner(root, use_gitignore=False),
-                 threshold=0.75)
-    assert len(report.rounds) == 1
-    assert report.rounds[0].pairs >= 1
-    assert any(j.verdict == "identical" for j in report.rounds[0].judgments)
-    assert {p: (root / p).read_text() for p in FILES} == before
+def test_find_judges_and_caches(env):
+    root, store, index, scanner, llm = env
+    prepare(store, index, llm, scanner)
+    first = find_duplicates(store, index, llm, threshold=THRESHOLD)
+    assert [(j.keep.name, j.remove.name) for j in first.accepted] == [("slugify", "make_slug")]
+    calls = len(llm.calls)
+    again = find_duplicates(store, index, llm, threshold=THRESHOLD)
+    assert [(j.keep.name, j.remove.name) for j in again.accepted] == [("slugify", "make_slug")]
+    assert len(llm.calls) == calls  # verdict reused, not asked again
+    assert "make_slug" in (root / "shop/util.py").read_text()  # find changes nothing
 
 
-def test_apply_merges_until_nothing_is_left(tmp_path):
-    root, store, index, llm = setup(tmp_path)
-    Scanner(root, use_gitignore=False).scan(store)
-    _keep_slugify(llm, store)
-    log = []
-    report = run(root, store, index, llm, scanner=Scanner(root, use_gitignore=False),
-                 threshold=0.75, apply=True, test_command=f"{sys.executable} check.py",
-                 log=log.append)
-    assert report.merged == 1, log
+def test_fix_merges_until_nothing_is_left(env):
+    root, store, index, scanner, llm = env
+    seen = []
+
+    def confirm(j, plan):
+        seen.append((j.keep.name, sorted(plan.edits)))
+        return YES
+
+    report = fix(root, store, index, llm, scanner, threshold=THRESHOLD,
+                 test_command=f"{sys.executable} check.py", confirm=confirm)
+    assert report.merged == 1
+    assert seen == [("slugify", ["shop/app.py", "shop/util.py"])]
     assert "make_slug" not in (root / "shop/util.py").read_text()
     assert (root / "shop/app.py").read_text().startswith("from shop.text import slugify\n")
     assert {f.name for f in store} == {"slugify", "read_config", "page_url"}
 
-    # A second run has nothing left to do and asks the LLM nothing new.
     calls = len(llm.calls)
-    again = run(root, store, index, llm, scanner=Scanner(root, use_gitignore=False),
-                threshold=0.75, apply=True, test_command=f"{sys.executable} check.py")
+    again = fix(root, store, index, llm, scanner, threshold=THRESHOLD,
+                test_command=f"{sys.executable} check.py")
     assert again.merged == 0
     assert len(llm.calls) == calls
+
+
+@pytest.mark.parametrize("answer,merged,stopped", [(NO, 0, False), (QUIT, 0, True), (ALL, 1, False)])
+def test_fix_respects_the_answer(env, answer, merged, stopped):
+    root, store, index, scanner, llm = env
+    before = (root / "shop/util.py").read_text()
+    report = fix(root, store, index, llm, scanner, threshold=THRESHOLD,
+                 confirm=lambda j, plan: answer)
+    assert (report.merged, report.stopped) == (merged, stopped)
+    if not merged:
+        assert (root / "shop/util.py").read_text() == before
+    if answer == NO:
+        # A declined pair is remembered and not offered again.
+        assert fix(root, store, index, llm, scanner, threshold=THRESHOLD,
+                   confirm=lambda j, plan: YES).merged == 0

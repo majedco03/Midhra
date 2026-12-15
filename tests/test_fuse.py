@@ -269,3 +269,20 @@ def test_broken_fused_code_is_rolled_back(tmp_path):
     out = merge(tmp_path, store, fn(store, "a"), fn(store, "b"), "def a(:\n    return (")
     assert out.outcome == "syntax-error"
     assert read(tmp_path, "a.py") == before
+
+
+def test_cross_module_adds_import_where_removed_was_used_locally(tmp_path):
+    store = project(tmp_path, {
+        "a.py": "def slug(s):\n    return s.lower()\n",
+        "b.py": '"""Helpers."""\nimport os\n\n\ndef low(s):\n    return s.lower()\n\n\n'
+                'def use():\n    return low(os.sep)\n',
+        "pkg/__init__.py": "",
+        "pkg/x.py": "def one():\n    return 1\n",
+        "pkg/y.py": "def uno():\n    return 1\n\n\ndef use():\n    return uno()\n",
+    })
+    assert merge(tmp_path, store, fn(store, "slug"), fn(store, "low")).merged
+    assert read(tmp_path, "b.py") == (
+        '"""Helpers."""\nimport os\nfrom a import slug\n\n\ndef use():\n    return slug(os.sep)\n'
+    )
+    assert merge(tmp_path, store := project(tmp_path, {}), fn(store, "one"), fn(store, "uno")).merged
+    assert read(tmp_path, "pkg/y.py").startswith("from .x import one\n\ndef use():\n    return one()")

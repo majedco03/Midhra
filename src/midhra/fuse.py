@@ -173,6 +173,7 @@ def plan_merge(
         tree = parser_for(spec).parse(data)
         blocked = reserved.get(path, [])
         imports: list[Node] = []
+        local_uses = 0
         for node in _walk(tree.root_node):
             if any(s <= node.start_byte < e for s, e in blocked):
                 continue
@@ -191,9 +192,14 @@ def plan_merge(
             if cross_module and _is_attribute_name(node):
                 raise MergeRefused(f"{path}:{node.start_point[0] + 1} reaches {remove.name} "
                                    "through a module attribute; only from-imports are rewritten")
+            if cross_module and path == remove.path:
+                local_uses += 1
             if rename:
                 plan.add(path, Edit(node.start_byte, node.end_byte, new))
                 plan.references += 1
+        if cross_module and path == remove.path and local_uses:
+            # The removed function was used in its own module: import the keeper there.
+            plan.add(path, _python_add_import(data, tree.root_node, path, keep))
         for stmt in imports:
             edit = _python_import_edit(data, stmt, path, keep, remove)
             if edit is not None:
@@ -201,7 +207,7 @@ def plan_merge(
                 plan.references += 1
 
     for path, edits in plan.edits.items():
-        edits.sort(key=lambda e: e.start)
+        edits.sort(key=lambda e: (e.start, e.end))
         for a, b in zip(edits, edits[1:]):
             if a.end > b.start:
                 raise MergeRefused(f"overlapping edits in {path}")
@@ -300,6 +306,32 @@ def _python_import_edit(
     return Edit(start, end, b"")
 
 
+def _python_add_import(data: bytes, module: Node, path: str, keep: FunctionRecord) -> Edit:
+    """Insert ``from <keeper's module> import <keeper>`` after the file's imports."""
+    here, there = PurePosixPath(path).parent, PurePosixPath(keep.path)
+    if here == there.parent and (here.as_posix() not in ("", ".")):
+        source = "." + there.stem  # sibling module in the same package
+    else:
+        parts = _module_parts(keep.path)
+        source = ".".join(parts[1:] if parts and parts[0] == "src" else parts)
+    line = f"from {source} import {keep.name}\n".encode()
+
+    pos = 0
+    for child in module.children:
+        if child.type in ("import_statement", "import_from_statement", "future_import_statement"):
+            pos = child.end_byte
+        elif pos == 0 and child.type == "expression_statement" and child.named_children and \
+                child.named_children[0].type == "string":
+            pos = child.end_byte  # module docstring
+        elif child.type != "comment":
+            break
+    if pos == 0:
+        return Edit(0, 0, line + b"\n")
+    nl = data.find(b"\n", pos)
+    pos = len(data) if nl == -1 else nl + 1
+    return Edit(pos, pos, line)
+
+
 def _new_module(old_text: str, importer: str, keep_path: str, remove_path: str) -> str:
     keep_parts = _module_parts(keep_path)
     if old_text.startswith("."):
@@ -329,10 +361,22 @@ def apply_plan(root: str | Path, plan: MergePlan) -> dict[str, bytes]:
     for path, edits in plan.edits.items():
         data = (root / path).read_bytes()
         backups[path] = data
-        for e in sorted(edits, key=lambda e: e.start, reverse=True):
+        for e in sorted(edits, key=lambda e: (e.start, e.end), reverse=True):
             data = data[: e.start] + e.text + data[e.end :]
         (root / path).write_bytes(data)
     return backups
+
+
+def preview(root: str | Path, plan: MergePlan) -> list[tuple[str, str, str]]:
+    """(path, before, after) for every file the plan changes, without writing."""
+    out = []
+    for path, edits in sorted(plan.edits.items()):
+        before = (Path(root) / path).read_bytes()
+        after = before
+        for e in sorted(edits, key=lambda e: (e.start, e.end), reverse=True):
+            after = after[: e.start] + e.text + after[e.end :]
+        out.append((path, before.decode("utf-8", "replace"), after.decode("utf-8", "replace")))
+    return out
 
 
 def restore(root: str | Path, backups: dict[str, bytes]) -> None:

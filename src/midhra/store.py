@@ -277,7 +277,8 @@ class FunctionStore:
             hashes = [
                 h
                 for (h,) in self._conn.execute(
-                    "SELECT body_hash FROM functions GROUP BY body_hash HAVING COUNT(*) > 1"
+                    "SELECT body_hash FROM functions WHERE extra NOT LIKE '%\"trivial\": true%' "
+                    "GROUP BY body_hash HAVING COUNT(*) > 1"
                 )
             ]
         return [

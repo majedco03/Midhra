@@ -198,7 +198,12 @@ class VectorIndex:
 
         pairs = sorted(best.values(), key=lambda p: (-p.similarity, p.a.id, p.b.id))
         if not include_judged:
-            pairs = [p for p in pairs if store.judged(p.a, p.b) is None]
+            # Accepted-but-not-yet-merged pairs stay: their verdict is reused.
+            pairs = [
+                p
+                for p in pairs
+                if (j := store.judged(p.a, p.b)) is None or j["outcome"] == "proposed"
+            ]
         return pairs
 
 
@@ -207,6 +212,8 @@ def _mergeable(a: FunctionRecord, b: FunctionRecord) -> bool:
         return False
     if "constructor" in (a.kind, b.kind):
         return False
+    if a.extra.get("trivial") or b.extra.get("trivial"):
+        return False  # stubs, overloads, abstract methods
     if a.path == b.path and (
         a.start_byte <= b.start_byte < a.end_byte or b.start_byte <= a.start_byte < b.end_byte
     ):

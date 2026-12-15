@@ -11,6 +11,8 @@ from midhra.models import FunctionRecord
 from midhra.store import FunctionStore
 
 MAX_CODE_CHARS = 12_000
+ATTEMPTS = 3
+MIN_WORDS = 4
 
 SYSTEM = """You document source code for a tool that finds functions with the same behavior.
 Describe what the function actually does, judged from its code, not from its name or comments.
@@ -54,11 +56,13 @@ def describe_functions(
         return result
 
     def work(fn: FunctionRecord) -> str:
-        text = llm.complete(SYSTEM, describe_prompt(fn), max_tokens=300)
-        text = " ".join(text.split())
-        if not text:
-            raise ValueError("empty description")
-        return text
+        # Models sometimes answer with nothing or a cut-off fragment: ask again.
+        text = ""
+        for _ in range(ATTEMPTS):
+            text = " ".join(llm.complete(SYSTEM, describe_prompt(fn), max_tokens=400).split())
+            if len(text.split()) >= MIN_WORDS:
+                return text
+        raise ValueError(f"no usable description after {ATTEMPTS} tries (last: {text!r})")
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         futures = {pool.submit(work, fn): fn for fn in todo}

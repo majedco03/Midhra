@@ -111,3 +111,41 @@ def test_default_model_is_a_local_hf_model(monkeypatch):
     monkeypatch.setenv("MIDHRA_EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
     assert embed_model_name() == "sentence-transformers/all-MiniLM-L6-v2"
     assert embed_model_name("x/y") == "x/y"
+
+
+def test_stubs_are_never_paired(store, tmp_path):
+    add(store, "p.py", "python",
+        "from typing import overload\n\n"
+        "@overload\ndef f(x: int) -> int: ...\n\n@overload\ndef f(x: str) -> str: ...\n\n"
+        "class P:\n    def a(self):\n        ...\n\n    def b(self):\n        pass\n")
+    assert store.identical_bodies() == []
+    describe_functions(store, FakeLLM())
+    index = VectorIndex(tmp_path / "chroma", embedder=fake_embedder)
+    index.sync(store)
+    assert index.candidate_pairs(store, threshold=0.0) == []
+
+
+def test_judge_retries_empty_answers(store):
+    add(store, "a.py", "python", "def a(x):\n    return x\n\ndef b(x):\n    return x\n")
+
+    class Flaky(FakeLLM):
+        def complete(self, system, user, *, max_tokens=1024):
+            if len(self.calls) < 2:
+                self.calls.append(system)
+                return ""
+            return super().complete(system, user, max_tokens=max_tokens)
+
+    llm = Flaky({frozenset({"a", "b"}): {"verdict": "identical", "keep": "A", "reason": "x"}})
+    assert judge_pair(llm, _pair(store)).verdict == IDENTICAL
+
+
+def test_describe_retries_short_answers(store):
+    add(store, "a.py", "python", "def a(x):\n    return x + 1\n")
+
+    class Terse(FakeLLM):
+        def complete(self, system, user, *, max_tokens=1024):
+            self.calls.append(system)
+            return "Accepts" if len(self.calls) < 3 else "Adds one to the given number."
+
+    assert describe_functions(store, Terse()).described == 1
+    assert store.find()[0].description == "Adds one to the given number."

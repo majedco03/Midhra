@@ -1,148 +1,156 @@
-"""Command line entry point: ``midhra``."""
+"""The ``midhra`` command.
+
+Five commands cover normal use, run from the repo you want to clean up:
+
+    midhra init      set up the model and the test command, once per repo
+    midhra scan      find every function and describe it
+    midhra find      list duplicate functions (changes nothing)
+    midhra fix       merge duplicates, showing each change and asking first
+    midhra status    what Midhra knows about this repo
+"""
 
 from __future__ import annotations
 
 import argparse
-import json
+import difflib
+import os
+import subprocess
 import sys
+import time
 from pathlib import Path
 
+from rich.console import Console
+from rich.markup import escape
+from rich.panel import Panel
+from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn
+from rich.prompt import Confirm, Prompt
+from rich.syntax import Syntax
+from rich.table import Table
+
+from midhra import __version__
+from midhra.config import STATE_DIR, Config, ensure_gitignored, load_dotenv
 from midhra.languages import LANGUAGES
 from midhra.scanner import Scanner
 from midhra.store import FunctionStore
 
-DEFAULT_DB = ".midhra/midhra.db"
+console = Console(highlight=False)
+err = Console(stderr=True, highlight=False)
+
+DB_FILE = "midhra.db"
+KEY_VARS = ("MIDHRA_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY")
+
+PROVIDERS = {
+    "openrouter": ("https://openrouter.ai/api/v1", "qwen/qwen-2.5-coder-32b-instruct"),
+    "ollama": ("http://localhost:11434/v1", "qwen2.5-coder:7b"),
+}
 
 
-def _db_path(args: argparse.Namespace) -> Path:
-    return Path(args.db) if args.db else Path(args.root) / DEFAULT_DB
+class CliError(Exception):
+    """A problem the user can fix; printed without a traceback."""
 
 
-def cmd_scan(args: argparse.Namespace) -> int:
-    scanner = Scanner(
-        args.root,
-        exclude=args.exclude,
-        use_gitignore=not args.no_gitignore,
-        workers=args.workers,
-    )
-    with FunctionStore(_db_path(args)) as store:
-        result = scanner.scan(store)
-        total = len(store)
-    print(
-        f"Scanned {result.files_scanned} files ({result.files_unchanged} unchanged, "
-        f"{result.files_removed} removed): {result.functions} functions found, "
-        f"{total} in store."
-    )
-    for lang, n in result.by_language.most_common():
-        print(f"  {lang:<12} {n}")
-    if result.files_with_syntax_errors:
-        print(f"{len(result.files_with_syntax_errors)} files have syntax errors (still scanned).")
-    for path, err in result.failures:
-        print(f"failed: {path}: {err}", file=sys.stderr)
-    return 1 if result.failures else 0
+# -- shared helpers ----------------------------------------------------------
 
 
-def cmd_stats(args: argparse.Namespace) -> int:
-    with FunctionStore(_db_path(args)) as store:
-        print(json.dumps(store.stats(), indent=2))
-    return 0
+def _root(args: argparse.Namespace) -> Path:
+    root = Path(args.root).resolve()
+    if not root.is_dir():
+        raise CliError(f"{root} is not a folder")
+    return root
 
 
-def cmd_list(args: argparse.Namespace) -> int:
-    with FunctionStore(_db_path(args)) as store:
-        records = store.find(name=args.name, path=args.path, language=args.language)
-    for r in records:
-        if args.json:
-            print(json.dumps(r.to_dict()))
-        else:
-            print(f"{r.id}  {r.path}:{r.start_line}-{r.end_line}  {r.kind:<11} {r.qualified_name}")
-    return 0
+def _config(args: argparse.Namespace) -> Config:
+    cfg = Config.load(_root(args))
+    for name in ("model", "base_url", "embed_model", "threshold", "workers", "test_command"):
+        value = getattr(args, name, None)
+        if value is not None:
+            setattr(cfg, name, value)
+    return cfg
 
 
-def cmd_show(args: argparse.Namespace) -> int:
-    with FunctionStore(_db_path(args)) as store:
-        r = store.get(args.id)
-    if r is None:
-        print(f"no function with id {args.id}", file=sys.stderr)
-        return 1
-    print(f"{r.qualified_name}  ({r.kind}, {r.language})  {r.path}:{r.start_line}-{r.end_line}")
-    if r.description:
-        print(f"\n{r.description}")
-    print(f"\n{r.code}")
-    return 0
+def _store(root: Path) -> FunctionStore:
+    return FunctionStore(root / STATE_DIR / DB_FILE)
 
 
-def cmd_duplicates(args: argparse.Namespace) -> int:
-    with FunctionStore(_db_path(args)) as store:
-        groups = store.identical_bodies()
-    for group in groups:
-        print(f"{len(group)} identical bodies:")
-        for r in group:
-            print(f"  {r.id}  {r.path}:{r.start_line}  {r.qualified_name}")
-    print(f"{len(groups)} groups.")
-    return 0
-
-
-def _llm(args: argparse.Namespace):
-    from midhra.llm import LLMSettings, OpenAICompatibleLLM
-
-    return OpenAICompatibleLLM(
-        LLMSettings.from_env(
-            model=args.model, base_url=args.base_url, requests_per_minute=args.rpm
-        )
-    )
-
-
-def _index(args: argparse.Namespace):
+def _index(root: Path, cfg: Config):
     from midhra.index import VectorIndex
 
-    return VectorIndex(_db_path(args).parent / "chroma", model_name=args.embed_model)
+    return VectorIndex(root / STATE_DIR / "chroma", model_name=cfg.embed_model)
 
 
-def cmd_describe(args: argparse.Namespace) -> int:
-    from midhra.describe import describe_functions
+def _llm(cfg: Config):
+    from midhra.llm import LLMError, LLMSettings, OpenAICompatibleLLM
 
-    llm = _llm(args)
-    with FunctionStore(_db_path(args)) as store:
-        result = describe_functions(
-            store,
-            llm,
-            workers=args.workers,
-            limit=args.limit,
-            on_progress=lambda d, n: print(f"\r{d}/{n}", end="", file=sys.stderr, flush=True),
+    if not cfg.model:
+        raise CliError("No model is set. Run [bold]midhra init[/] first, or pass --model.")
+    settings = LLMSettings.from_env(
+        model=cfg.model, base_url=cfg.base_url, requests_per_minute=cfg.requests_per_minute
+    )
+    if "localhost" not in (settings.base_url or "") and not settings.api_key:
+        raise CliError(
+            "No API key found. Put [bold]OPENROUTER_API_KEY=...[/] (or MIDHRA_API_KEY) in a "
+            ".env file in this repo, or export it."
         )
-    print(f"\nDescribed {result.described} functions.", file=sys.stderr)
-    for fid, err in result.failures[:20]:
-        print(f"failed: {fid}: {err}", file=sys.stderr)
-    return 1 if result.failures else 0
+    try:
+        return OpenAICompatibleLLM(settings)
+    except LLMError as exc:
+        raise CliError(str(exc)) from None
 
 
-def cmd_embed(args: argparse.Namespace) -> int:
-    with FunctionStore(_db_path(args)) as store:
-        embedded, removed = _index(args).sync(store)
-    print(f"Embedded {embedded} descriptions, removed {removed} stale vectors.")
-    return 0
+def _scanner(root: Path, cfg: Config) -> Scanner:
+    return Scanner(root, exclude=cfg.exclude)
 
 
-def cmd_pairs(args: argparse.Namespace) -> int:
-    with FunctionStore(_db_path(args)) as store:
-        index = _index(args)
-        index.sync(store)
-        pairs = index.candidate_pairs(
-            store, threshold=args.threshold, include_judged=args.all
+def _where(fn) -> str:
+    return f"{fn.path}:{fn.start_line}"
+
+
+def _progress() -> Progress:
+    return Progress(
+        SpinnerColumn(),
+        TextColumn("{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        console=err,
+        transient=True,
+    )
+
+
+def _prepare(root: Path, cfg: Config, store: FunctionStore, index, llm) -> None:
+    from midhra.agent import prepare
+
+    start = time.monotonic()
+    with _progress() as progress:
+        task = progress.add_task("Scanning and describing functions", total=None)
+
+        def on_describe(done: int, total: int) -> None:
+            progress.update(task, description="Describing functions", completed=done, total=total)
+
+        result = prepare(
+            store, index, llm, _scanner(root, cfg), workers=cfg.workers, on_describe=on_describe
         )
-    for p in pairs:
-        print(
-            f"{p.similarity:.3f}  {p.a.qualified_name} ({p.a.path}:{p.a.start_line})"
-            f"  ~  {p.b.qualified_name} ({p.b.path}:{p.b.start_line})"
+    scan, described = result.scan, result.described
+    parts = [f"{len(store)} functions"]
+    if scan.files_scanned:
+        parts.append(f"{scan.files_scanned} files scanned")
+    if described.described:
+        parts.append(f"{described.described} newly described")
+    if result.embedded:
+        parts.append(f"{result.embedded} embedded")
+    console.print(f"[green]✓[/] {', '.join(parts)} [dim]({time.monotonic() - start:.0f}s)[/]")
+    if described.failures:
+        console.print(
+            f"[yellow]![/] {len(described.failures)} functions could not be described "
+            "and are left out this time. They are retried on the next run."
         )
-    print(f"{len(pairs)} pairs.")
-    return 0
+        for fid, error in described.failures[:3]:
+            fn = store.get(fid)
+            console.print(f"  [dim]{_where(fn) if fn else fid}: {escape(error)}[/]")
+    for path, error in scan.failures[:5]:
+        console.print(f"[yellow]![/] could not read {path}: {escape(error)}")
 
 
-def _git_dirty(root: str) -> bool:
-    import subprocess
-
+def _git_dirty(root: Path) -> bool:
     try:
         out = subprocess.run(
             ["git", "status", "--porcelain", "--untracked-files=no"],
@@ -153,125 +161,424 @@ def _git_dirty(root: str) -> bool:
     return bool(out.strip())
 
 
-def cmd_run(args: argparse.Namespace) -> int:
-    from midhra.agent import run
+def _guess_test_command(root: Path) -> str | None:
+    if any((root / f).exists() for f in ("pyproject.toml", "pytest.ini", "setup.py", "tests")):
+        return "python -m pytest -q"
+    if (root / "package.json").exists():
+        return "npm test"
+    if (root / "go.mod").exists():
+        return "go test ./..."
+    if (root / "Cargo.toml").exists():
+        return "cargo test"
+    if (root / "pom.xml").exists():
+        return "mvn -q test"
+    if (root / "build.gradle").exists() or (root / "build.gradle.kts").exists():
+        return "./gradlew test"
+    return None
 
-    if args.apply:
-        if not args.test_cmd and not args.no_tests:
-            print("--apply needs --test-cmd (or --no-tests to merge unverified).", file=sys.stderr)
-            return 2
-        if _git_dirty(args.root) and not args.allow_dirty:
-            print("Uncommitted changes in the repo: commit or stash first, or pass "
-                  "--allow-dirty.", file=sys.stderr)
-            return 2
-    llm = _llm(args)
-    scanner = Scanner(args.root, exclude=args.exclude)
-    with FunctionStore(_db_path(args)) as store:
-        report = run(
-            args.root,
-            store,
-            _index(args),
-            llm,
-            scanner=scanner,
-            threshold=args.threshold,
-            apply=args.apply,
-            test_command=args.test_cmd,
-            max_rounds=args.max_rounds,
-            max_pairs=args.max_pairs,
-            workers=args.workers,
-            log=print,
+
+# -- commands ----------------------------------------------------------------
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    root = _root(args)
+    cfg = Config.load(root)
+    interactive = not args.yes and sys.stdin.isatty()
+    console.print(Panel.fit(f"Setting up Midhra in [bold]{root}[/]", border_style="cyan"))
+
+    provider = args.provider
+    if provider is None and args.base_url is None and interactive:
+        provider = Prompt.ask(
+            "Which model provider?", choices=["openrouter", "ollama", "other"], default="openrouter"
         )
-    if args.apply:
-        print(f"Done: {report.merged} merges in {len(report.rounds)} rounds.")
+    provider = provider or ("other" if args.base_url else "openrouter")
+    base_url, model_hint = PROVIDERS.get(provider, (None, None))
+    cfg.base_url = args.base_url or base_url or cfg.base_url
+    if cfg.base_url is None and interactive:
+        cfg.base_url = Prompt.ask("API base URL (OpenAI-compatible)")
+    if args.model:
+        cfg.model = args.model
+    elif interactive:
+        cfg.model = Prompt.ask("Model", default=cfg.model or model_hint)
     else:
-        print("Dry run: nothing was changed. Pass --apply to merge.")
+        cfg.model = cfg.model or model_hint
+
+    if provider != "ollama" and "localhost" not in (cfg.base_url or ""):
+        if any(os.environ.get(v) for v in KEY_VARS):
+            console.print("[green]✓[/] API key found")
+        elif interactive and Confirm.ask(
+            "No API key found. Save one to .env now? (.env is kept out of git)", default=True
+        ):
+            key = Prompt.ask("API key", password=True)
+            with open(root / ".env", "a") as fh:
+                fh.write(f"\nOPENROUTER_API_KEY={key}\n")
+            load_dotenv(root / ".env")
+        else:
+            console.print("[yellow]![/] Add [bold]OPENROUTER_API_KEY=...[/] to .env before scanning.")
+
+    guess = _guess_test_command(root)
+    if args.test_cmd:
+        cfg.test_command = args.test_cmd
+    elif interactive:
+        cfg.test_command = (
+            Prompt.ask("Command that runs your tests", default=cfg.test_command or guess or "")
+            or None
+        )
+    else:
+        cfg.test_command = cfg.test_command or guess
+    if args.embed_model:
+        cfg.embed_model = args.embed_model
+
+    path = cfg.save(root)
+    added = ensure_gitignored(root)
+    console.print(f"[green]✓[/] Saved {path.relative_to(root)}")
+    if added:
+        console.print(f"[green]✓[/] Added {', '.join(added)} to .gitignore")
+    _print_settings(cfg)
+    console.print("\nNext: [bold]midhra scan[/], then [bold]midhra find[/].")
+    return 0
+
+
+def _print_settings(cfg: Config) -> None:
+    from midhra.index import embed_model_name
+    from midhra.llm import DEFAULT_BASE_URL
+
+    t = Table(show_header=False, box=None, padding=(0, 2))
+    t.add_row("Model", cfg.model or "[red]not set[/]")
+    t.add_row("API", cfg.base_url or DEFAULT_BASE_URL)
+    has_key = any(os.environ.get(v) for v in KEY_VARS)
+    t.add_row("API key", "[green]found[/]" if has_key else "[yellow]not found[/]")
+    t.add_row("Embeddings", f"{embed_model_name(cfg.embed_model)} [dim](local)[/]")
+    t.add_row("Tests", cfg.test_command or "[yellow]not set[/]")
+    t.add_row("Threshold", f"{cfg.threshold}")
+    console.print(t)
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    root, cfg = _root(args), _config(args)
+    llm = _llm(cfg)
+    with _store(root) as store:
+        _prepare(root, cfg, store, _index(root, cfg), llm)
+        stats = store.stats()
+    langs = ", ".join(f"{lang} {n}" for lang, n in stats["by_language"].items())
+    if langs:
+        console.print(f"  [dim]{langs}[/]")
+    console.print("Next: [bold]midhra find[/] lists duplicates.")
+    return 0
+
+
+def cmd_find(args: argparse.Namespace) -> int:
+    from midhra.agent import find_duplicates
+    from midhra.judge import DIFFERENT
+
+    root, cfg = _root(args), _config(args)
+    llm = _llm(cfg)
+    with _store(root) as store:
+        index = _index(root, cfg)
+        _prepare(root, cfg, store, index, llm)
+        with _progress() as progress:
+            total = min(len(index.candidate_pairs(store, threshold=cfg.threshold)), args.max_pairs)
+            task = progress.add_task("Comparing similar functions", total=total)
+            findings = find_duplicates(
+                store, index, llm, threshold=cfg.threshold, max_pairs=args.max_pairs,
+                workers=cfg.workers, on_judged=lambda _j: progress.advance(task),
+            )
+
+    if not findings.judgments:
+        console.print(f"[green]✓[/] No similar functions above {cfg.threshold} similarity.")
+        return 0
+
+    table = Table(title="Similar functions", title_justify="left", expand=True)
+    table.add_column("#", justify="right", style="dim", no_wrap=True)
+    table.add_column("Sim", justify="right", no_wrap=True)
+    table.add_column("Verdict", no_wrap=True)
+    table.add_column("Keep")
+    table.add_column("Remove")
+    table.add_column("Why", ratio=2)
+    styles = {"identical": "bold green", "fusable": "bold cyan", DIFFERENT: "dim"}
+    shown = 0
+    for i, j in enumerate(findings.judgments, 1):
+        if j.verdict == DIFFERENT and j.error is None and not args.all:
+            continue
+        shown += 1
+        if j.error or j.verdict == DIFFERENT:
+            first, second = j.pair.a, j.pair.b
+        else:
+            first, second = j.keep, j.remove
+        table.add_row(
+            str(i),
+            f"{j.pair.similarity:.2f}",
+            "[red]error[/]" if j.error else f"[{styles[j.verdict]}]{j.verdict}[/]",
+            f"{first.qualified_name}\n[dim]{_where(first)}[/]",
+            f"{second.qualified_name}\n[dim]{_where(second)}[/]",
+            escape(j.error or j.reason),
+        )
+    accepted = len(findings.accepted)
+    different = sum(1 for j in findings.judgments if j.verdict == DIFFERENT and not j.error)
+    errors = sum(1 for j in findings.judgments if j.error)
+    if shown:
+        console.print(table)
+    summary = f"[bold]{accepted}[/] can be merged, {different} are different"
+    if errors:
+        summary += f", {errors} could not be judged (retried next run)"
+    if different and not args.all:
+        summary += " [dim](--all shows every pair)[/]"
+    console.print(summary + ".")
+    if accepted:
+        console.print("Next: [bold]midhra fix[/] shows each change and asks before applying it.")
+    return 0
+
+
+def _show_merge(root: Path, j, plan, number: int) -> None:
+    from midhra.fuse import preview
+
+    title = (
+        f"[bold]{number}.[/] keep [bold green]{j.keep.qualified_name}[/] "
+        f"[dim]({_where(j.keep)})[/], remove [bold red]{j.remove.qualified_name}[/] "
+        f"[dim]({_where(j.remove)})[/]"
+    )
+    console.print(
+        Panel(f"[bold]{j.verdict}[/]: {escape(j.reason)}", title=title, title_align="left",
+              border_style="cyan")
+    )
+    for path, before, after in preview(root, plan):
+        diff = "".join(
+            difflib.unified_diff(
+                before.splitlines(keepends=True), after.splitlines(keepends=True),
+                fromfile=f"a/{path}", tofile=f"b/{path}", n=2,
+            )
+        )
+        console.print(Syntax(diff, "diff", theme="ansi_dark", background_color="default"))
+
+
+def cmd_fix(args: argparse.Namespace) -> int:
+    from midhra.agent import ALL, NO, QUIT, YES, fix
+
+    root, cfg = _root(args), _config(args)
+    if not cfg.test_command and not args.no_tests:
+        raise CliError(
+            "No test command is set, so merges can't be checked. Set one with "
+            "[bold]midhra init[/] or --test-cmd, or pass --no-tests to merge unchecked."
+        )
+    if _git_dirty(root) and not args.allow_dirty:
+        raise CliError(
+            "This repo has uncommitted changes. Commit or stash them first, so Midhra's "
+            "changes are one clean diff to review (or pass --allow-dirty)."
+        )
+    llm = _llm(cfg)
+    interactive = not args.yes and sys.stdin.isatty()
+    if not interactive and not args.yes:
+        raise CliError("fix asks before each merge. Pass --yes to merge without asking.")
+    counter = [0]
+
+    def confirm(j, plan) -> str:
+        counter[0] += 1
+        _show_merge(root, j, plan, counter[0])
+        if not interactive:
+            return YES
+        answer = Prompt.ask(
+            "Apply this merge? [bold]y[/]es, [bold]n[/]o, [bold]a[/]ll remaining, [bold]q[/]uit",
+            choices=["y", "n", "a", "q"], default="y", show_choices=False,
+        )
+        return {"y": YES, "n": NO, "a": ALL, "q": QUIT}[answer]
+
+    tested = "tests passed" if cfg.test_command and not args.no_tests else "not tested"
+
+    def on_event(event) -> None:
+        j = event.judgment
+        name = f"{j.remove.qualified_name} → {j.keep.qualified_name}"
+        if event.outcome == "merged":
+            console.print(f"[green]✓ merged[/] {name} [dim]({escape(event.detail)}; {tested})[/]")
+        elif event.outcome == "declined":
+            console.print(f"[dim]– skipped {name}[/]")
+        elif event.outcome == "tests-failed":
+            console.print(f"[red]✗ tests failed[/] after merging {name}; every file was restored.")
+            tail = "\n".join(event.detail.strip().splitlines()[-8:])
+            console.print(Panel(escape(tail), border_style="red", title="test output"))
+        elif event.outcome == "syntax-error":
+            console.print(f"[red]✗ {escape(event.detail)}[/]; every file was restored.")
+        else:
+            console.print(f"[yellow]! not merged[/] {name}: {escape(event.detail)}")
+
+    def on_round(number: int, findings) -> None:
+        if findings.accepted:
+            console.print(
+                f"\n[bold]Round {number}[/]: {len(findings.accepted)} pair(s) to merge"
+            )
+
+    with _store(root) as store:
+        index = _index(root, cfg)
+        _prepare(root, cfg, store, index, llm)
+        report = fix(
+            root, store, index, llm, _scanner(root, cfg),
+            threshold=cfg.threshold,
+            test_command=None if args.no_tests else cfg.test_command,
+            max_rounds=args.max_rounds, max_pairs=args.max_pairs, workers=cfg.workers,
+            confirm=confirm, on_event=on_event, on_round=on_round,
+        )
+
+    if report.stopped:
+        console.print("Stopped. Run [bold]midhra fix[/] again to pick up where you left off.")
+    if report.merged:
+        console.print(
+            f"\n[bold green]{report.merged} merge(s) applied.[/] Review them with "
+            "[bold]git diff[/], then commit."
+        )
+    elif report.events and not report.stopped:
+        console.print("No merges were applied.")
+    elif not report.stopped:
+        console.print("[green]✓[/] Nothing left to merge.")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    root = _root(args)
+    cfg = _config(args)
+    _print_settings(cfg)
+    if not (root / STATE_DIR / DB_FILE).exists():
+        console.print("\nNo scan yet. Run [bold]midhra scan[/].")
+        return 0
+    with _store(root) as store:
+        stats = store.stats()
+        judgments = store.judgments()
+    console.print()
+    t = Table(show_header=False, box=None, padding=(0, 2))
+    t.add_row("Files", str(stats["files"]))
+    t.add_row("Functions", str(stats["functions"]))
+    t.add_row("Described", f"{stats['described']} of {stats['functions']}")
+    labels = {
+        "merged": "merged", "proposed": "ready to merge", "kept-apart": "different", "declined": "skipped by you",
+        "refused": "not safe to rewrite", "tests-failed": "failed the tests",
+        "syntax-error": "broke the syntax",
+    }
+    outcomes: dict[str, int] = {}
+    for j in judgments:
+        outcomes[j["outcome"]] = outcomes.get(j["outcome"], 0) + 1
+    if outcomes:
+        t.add_row("Pairs judged", ", ".join(f"{n} {labels.get(k, k)}" for k, n in outcomes.items()))
+    t.add_row("Languages", ", ".join(f"{k} {v}" for k, v in stats["by_language"].items()))
+    console.print(t)
+    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    root = _root(args)
+    with _store(root) as store:
+        records = store.find(name=args.name, path=args.path, language=args.language)
+    t = Table(box=None, padding=(0, 2))
+    for col in ("id", "where", "kind", "name"):
+        t.add_column(col, style="dim" if col == "id" else None)
+    for r in records:
+        t.add_row(r.id, _where(r), r.kind, r.qualified_name)
+    console.print(t)
+    console.print(f"[dim]{len(records)} functions[/]")
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    root = _root(args)
+    with _store(root) as store:
+        r = store.get(args.id)
+    if r is None:
+        raise CliError(f"No function with id {args.id}. [bold]midhra list[/] shows ids.")
+    console.print(f"[bold]{r.qualified_name}[/] [dim]{r.kind}, {_where(r)}[/]")
+    if r.description:
+        console.print(escape(r.description))
+    console.print(Syntax(r.code, r.language, line_numbers=True, start_line=r.start_line))
     return 0
 
 
 def cmd_languages(args: argparse.Namespace) -> int:
     for spec in LANGUAGES:
-        print(f"{spec.name:<12} {' '.join(spec.extensions)}")
+        console.print(f"{spec.name:<12} [dim]{' '.join(spec.extensions)}[/]")
     return 0
+
+
+# -- parser ------------------------------------------------------------------
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="midhra", description="Find and fuse duplicate functions in a codebase."
+        prog="midhra",
+        description="Find functions that do the same thing, and merge them.",
+        epilog="Start with: midhra init, then midhra scan, midhra find, midhra fix.",
     )
-    sub = p.add_subparsers(dest="command", required=True)
+    p.add_argument("--version", action="version", version=f"midhra {__version__}")
+    sub = p.add_subparsers(dest="command", metavar="<command>")
 
-    def with_store(sp: argparse.ArgumentParser) -> argparse.ArgumentParser:
-        sp.add_argument("root", nargs="?", default=".", help="codebase root (default: .)")
-        sp.add_argument("--db", help=f"store file (default: ROOT/{DEFAULT_DB})")
-        sp.add_argument("--embed-model", help="local Hugging Face embedding model "
-                        "(default: $MIDHRA_EMBED_MODEL or BAAI/bge-small-en-v1.5)")
+    def cmd(name: str, help: str, func) -> argparse.ArgumentParser:
+        sp = sub.add_parser(name, help=help, description=help[0].upper() + help[1:] + ".")
+        sp.add_argument("root", nargs="?", default=".", help="the repo (default: current folder)")
+        sp.set_defaults(func=func)
         return sp
 
-    s = with_store(sub.add_parser("scan", help="scan the codebase into the function store"))
-    s.add_argument("--exclude", action="append", default=[], metavar="GLOB",
-                   help="skip files matching GLOB (repeatable)")
-    s.add_argument("--no-gitignore", action="store_true",
-                   help="walk the tree instead of asking git which files to scan")
-    s.add_argument("--workers", type=int, default=None, help="parser processes (default: CPUs)")
-    s.set_defaults(func=cmd_scan)
+    def model_opts(sp: argparse.ArgumentParser) -> None:
+        g = sp.add_argument_group("model overrides (normally set by midhra init)")
+        g.add_argument("--model", help="model id")
+        g.add_argument("--base-url", help="OpenAI-compatible API URL")
+        g.add_argument("--embed-model", help="local Hugging Face embedding model")
+        g.add_argument("--workers", type=int, help="parallel LLM calls (default 8)")
 
-    with_store(sub.add_parser("stats", help="summarize the store")).set_defaults(func=cmd_stats)
+    def pair_opts(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--threshold", type=float,
+                        help="how similar two functions must be to compare them (default 0.85)")
+        sp.add_argument("--max-pairs", type=int, default=50,
+                        help="most pairs to judge per round (default 50)")
 
-    s = with_store(sub.add_parser("list", help="list stored functions"))
-    s.add_argument("--name", help="bare or qualified name")
-    s.add_argument("--path", help="root-relative file path")
+    s = cmd("init", "set up the model and the test command for this repo", cmd_init)
+    s.add_argument("--provider", choices=["openrouter", "ollama", "other"])
+    s.add_argument("--model")
+    s.add_argument("--base-url")
+    s.add_argument("--embed-model")
+    s.add_argument("--test-cmd", help="command that runs the tests")
+    s.add_argument("-y", "--yes", action="store_true", help="don't ask; use flags and defaults")
+
+    model_opts(cmd("scan", "find every function and describe it", cmd_scan))
+
+    s = cmd("find", "list duplicate functions (changes nothing)", cmd_find)
+    pair_opts(s)
+    s.add_argument("--all", action="store_true", help="also show pairs judged different")
+    model_opts(s)
+
+    s = cmd("fix", "merge duplicates, showing each change and asking first", cmd_fix)
+    pair_opts(s)
+    s.add_argument("--test-cmd", dest="test_command", help="override the test command")
+    s.add_argument("-y", "--yes", action="store_true", help="apply every safe merge without asking")
+    s.add_argument("--no-tests", action="store_true", help="merge without running tests")
+    s.add_argument("--allow-dirty", action="store_true", help="run with uncommitted changes")
+    s.add_argument("--max-rounds", type=int, default=10, help="stop after N rounds (default 10)")
+    model_opts(s)
+
+    cmd("status", "show settings and what Midhra knows about this repo", cmd_status)
+
+    s = cmd("list", "list the functions found", cmd_list)
+    s.add_argument("--name")
+    s.add_argument("--path")
     s.add_argument("--language")
-    s.add_argument("--json", action="store_true", help="one JSON record per line")
-    s.set_defaults(func=cmd_list)
 
-    s = sub.add_parser("show", help="print one function")
+    s = sub.add_parser("show", help="print one function", description="Print one function.")
     s.add_argument("id")
-    with_store(s)
+    s.add_argument("root", nargs="?", default=".")
     s.set_defaults(func=cmd_show)
-
-    with_store(
-        sub.add_parser("duplicates", help="list functions with textually identical bodies")
-    ).set_defaults(func=cmd_duplicates)
-
-    def with_llm(sp: argparse.ArgumentParser) -> argparse.ArgumentParser:
-        sp.add_argument("--model", help="model id (default: $MIDHRA_MODEL)")
-        sp.add_argument("--base-url", help="OpenAI-compatible API URL (default: $MIDHRA_BASE_URL "
-                        "or OpenRouter)")
-        sp.add_argument("--rpm", type=float, help="max requests per minute (free tiers)")
-        sp.add_argument("--workers", type=int, default=8, help="parallel LLM calls (default: 8)")
-        return sp
-
-    s = with_llm(with_store(sub.add_parser("describe", help="LLM-describe undescribed functions")))
-    s.add_argument("--limit", type=int, help="describe at most N functions")
-    s.set_defaults(func=cmd_describe)
-
-    with_store(sub.add_parser("embed", help="embed descriptions into the vector index")
-               ).set_defaults(func=cmd_embed)
-
-    s = with_store(sub.add_parser("pairs", help="list candidate pairs of similar functions"))
-    s.add_argument("--threshold", type=float, default=0.85)
-    s.add_argument("--all", action="store_true", help="include pairs already judged")
-    s.set_defaults(func=cmd_pairs)
-
-    s = with_llm(with_store(sub.add_parser("run", help="the full loop: scan, describe, embed, "
-                                            "judge and (with --apply) merge")))
-    s.add_argument("--apply", action="store_true", help="change the code (default: dry run)")
-    s.add_argument("--test-cmd", help="shell command that must pass after every merge")
-    s.add_argument("--no-tests", action="store_true", help="allow --apply without --test-cmd")
-    s.add_argument("--allow-dirty", action="store_true", help="allow uncommitted changes")
-    s.add_argument("--threshold", type=float, default=0.85, help="cosine similarity (default 0.85)")
-    s.add_argument("--max-rounds", type=int, default=10)
-    s.add_argument("--max-pairs", type=int, default=50, help="pairs judged per round")
-    s.add_argument("--exclude", action="append", default=[], metavar="GLOB")
-    s.set_defaults(func=cmd_run)
 
     sub.add_parser("languages", help="list supported languages").set_defaults(func=cmd_languages)
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    return args.func(args)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 0
+    try:
+        return args.func(args)
+    except CliError as exc:
+        err.print(f"[red]Error:[/] {exc}")
+        return 2
+    except KeyboardInterrupt:
+        err.print("\nStopped.")
+        return 130
 
 
 if __name__ == "__main__":

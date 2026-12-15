@@ -62,7 +62,20 @@ def judge_prompt(pair: Pair) -> str:
     return f"{_show('A', pair.a)}\n\n{_show('B', pair.b)}"
 
 
+ATTEMPTS = 3
+
+
 def judge_pair(llm: LLM, pair: Pair) -> Judgment:
+    """Ask up to ``ATTEMPTS`` times; an unusable answer becomes an error judgment."""
+    result = _judge_once(llm, pair)
+    for _ in range(ATTEMPTS - 1):
+        if result.error is None:
+            break
+        result = _judge_once(llm, pair)
+    return result
+
+
+def _judge_once(llm: LLM, pair: Pair) -> Judgment:
     try:
         answer = parse_json_object(llm.complete(SYSTEM, judge_prompt(pair), max_tokens=4096))
         verdict = str(answer.get("verdict", "")).strip().lower()

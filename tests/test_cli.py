@@ -1,25 +1,118 @@
-from midhra.cli import main
+import subprocess
+import textwrap
+
+import pytest
+
+from fakes import FakeLLM, fake_embedder
+from midhra import cli
+from midhra.config import Config, load_dotenv
+from midhra.index import VectorIndex
 
 
-def test_scan_list_show_duplicates(tmp_path, capsys):
-    (tmp_path / "a.py").write_text("def a(x):\n    return x + 1\n")
-    (tmp_path / "b.js").write_text("function b(x) {\n  return x + 1;\n}\n")
-    (tmp_path / "c.py").write_text("def c(x):\n    return x + 1\n")
-    db = str(tmp_path / "s.db")
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "a.py").write_text("def slug(s):\n    return '-'.join(s.lower().split())\n")
+    (root / "b.py").write_text(textwrap.dedent("""\
+        def make_slug(value):
+            return '-'.join(value.lower().split())
 
-    assert main(["scan", str(tmp_path), "--db", db, "--no-gitignore"]) == 0
-    assert "3 functions found" in capsys.readouterr().out
 
-    assert main(["list", str(tmp_path), "--db", db]) == 0
+        def use():
+            return make_slug('A B')
+        """))
+    (root / "check.py").write_text("import b\nassert b.use() == 'a-b'\n")
+    llm = FakeLLM({frozenset({"slug", "make_slug"}): {
+        "verdict": "identical", "keep": "A", "reason": "same"}})
+    monkeypatch.setattr(cli, "_llm", lambda cfg: llm)
+    monkeypatch.setattr(
+        cli, "_index", lambda root, cfg: VectorIndex(root / ".midhra" / "chroma",
+                                                     embedder=fake_embedder))
+    monkeypatch.chdir(root)
+    return root, llm
+
+
+def keep_slug(root, llm):
+    from midhra.store import FunctionStore
+
+    with FunctionStore(root / ".midhra" / "midhra.db") as store:
+        a = min((f for f in store if f.name in ("slug", "make_slug")), key=lambda f: f.id)
+    if a.name != "slug":
+        llm.verdicts[frozenset({"slug", "make_slug"})]["keep"] = "B"
+
+
+def test_init_writes_config_and_gitignore(repo, monkeypatch):
+    root, _ = repo
+    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+    assert cli.main(["init", "--yes", "--model", "m/x", "--test-cmd", "python check.py"]) == 0
+    cfg = Config.load(root)
+    assert (cfg.model, cfg.test_command) == ("m/x", "python check.py")
+    assert cfg.base_url == "https://openrouter.ai/api/v1"
+    assert ".midhra/" in (root / ".gitignore").read_text()
+    assert ".env" in (root / ".gitignore").read_text()
+    assert "x" not in (root / ".midhra" / "config.toml").read_text().replace("m/x", "")
+
+
+def test_scan_find_fix_status(repo, capsys):
+    root, llm = repo
+    cfg = Config(model="m", test_command="python check.py", threshold=0.75)
+    cfg.save(root)
+    assert cli.main(["scan"]) == 0
+    assert "3 functions" in capsys.readouterr().out
+    keep_slug(root, llm)
+
+    assert cli.main(["find"]) == 0
     out = capsys.readouterr().out
-    fid = out.split()[0]
-    assert "a.py:1-2" in out and "b.js:1-3" in out
+    assert "identical" in out and "make_slug" in out and "1 can be merged" in out
 
-    assert main(["show", fid, str(tmp_path), "--db", db]) == 0
-    assert "return x + 1" in capsys.readouterr().out
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    assert cli.main(["fix", "--yes", "--allow-dirty"]) == 0
+    out = capsys.readouterr().out
+    assert "-def make_slug(value):" in out  # the diff was shown
+    assert "merged" in out and "1 merge(s) applied" in out
+    assert "make_slug" not in (root / "b.py").read_text()
 
-    assert main(["duplicates", str(tmp_path), "--db", db]) == 0
-    assert "2 identical bodies" in capsys.readouterr().out
+    assert cli.main(["status"]) == 0
+    assert "Functions" in capsys.readouterr().out
 
-    assert main(["stats", str(tmp_path), "--db", db]) == 0
-    assert '"functions": 3' in capsys.readouterr().out
+
+def test_fix_needs_tests_and_a_clean_tree(repo, capsys):
+    root, _ = repo
+    Config(model="m").save(root)
+    assert cli.main(["fix", "--yes"]) == 2
+    assert "No test command" in capsys.readouterr().err
+
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"],
+                   cwd=root, check=True)
+    (root / "a.py").write_text("# dirty\n")
+    assert cli.main(["fix", "--yes", "--no-tests"]) == 2
+    assert "uncommitted changes" in capsys.readouterr().err
+
+
+def test_missing_model_is_a_friendly_error(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MIDHRA_MODEL", raising=False)
+    assert cli.main(["scan"]) == 2
+    assert "midhra init" in capsys.readouterr().err
+
+
+def test_help_lists_the_main_commands(capsys):
+    assert cli.main([]) == 0
+    out = capsys.readouterr().out
+    for name in ("init", "scan", "find", "fix", "status"):
+        assert name in out
+
+
+def test_dotenv_formats(tmp_path, monkeypatch):
+    for var in ("A1", "A2", "A3", "A4"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("A4", "kept")
+    env = tmp_path / ".env"
+    env.write_text('# c\nA1 = spaced\nexport A2="quoted"\nA3=v # note\nA4=overridden\n')
+    assert sorted(load_dotenv(env)) == ["A1", "A2", "A3"]
+    import os
+    assert (os.environ["A1"], os.environ["A2"], os.environ["A3"], os.environ["A4"]) == (
+        "spaced", "quoted", "v", "kept")

@@ -1,105 +1,167 @@
-"""Step 6: the loop. Scan, describe, embed, pair, judge, merge, repeat."""
+"""The loop, in three pieces the CLI drives:
+
+- :func:`prepare`: scan, describe, embed (steps 1 to 3);
+- :func:`find_duplicates`: candidate pairs and verdicts (step 4);
+- :func:`fix`: merge accepted pairs, rescan, repeat until nothing is left (steps 5 and 6).
+"""
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from midhra.describe import describe_functions
-from midhra.fuse import merge
+from midhra.describe import DescribeResult, describe_functions
+from midhra.fuse import MergePlan, MergeRefused, merge, plan_merge
 from midhra.index import Pair, VectorIndex
 from midhra.judge import DIFFERENT, Judgment, judge_pairs
 from midhra.llm import LLM
-from midhra.scanner import Scanner
+from midhra.scanner import Scanner, ScanResult
 from midhra.store import FunctionStore
 
+PROPOSED = "proposed"
+
 
 @dataclass
-class RoundReport:
-    number: int
-    described: int = 0
-    pairs: int = 0
+class Prepared:
+    scan: ScanResult
+    described: DescribeResult
+    embedded: int
+
+
+def prepare(
+    store: FunctionStore,
+    index: VectorIndex,
+    llm: LLM,
+    scanner: Scanner,
+    *,
+    workers: int = 8,
+    on_describe: Callable[[int, int], None] | None = None,
+) -> Prepared:
+    """Bring the store and the index up to date with the code."""
+    scan = scanner.scan(store)
+    described = describe_functions(store, llm, workers=workers, on_progress=on_describe)
+    embedded, _ = index.sync(store)
+    return Prepared(scan, described, embedded)
+
+
+@dataclass
+class Findings:
+    pairs: list[Pair] = field(default_factory=list)
     judgments: list[Judgment] = field(default_factory=list)
-    merges: list[tuple[Judgment, str, str]] = field(default_factory=list)
-    """(judgment, outcome, detail) for every merge attempted."""
+    """One per pair judged, in pair order (new and reused)."""
 
     @property
-    def merged(self) -> int:
-        return sum(1 for _, outcome, _ in self.merges if outcome == "merged")
+    def accepted(self) -> list[Judgment]:
+        return [j for j in self.judgments if j.error is None and j.verdict != DIFFERENT]
 
 
-@dataclass
-class RunReport:
-    rounds: list[RoundReport] = field(default_factory=list)
-
-    @property
-    def merged(self) -> int:
-        return sum(r.merged for r in self.rounds)
-
-
-def run(
-    root: str | Path,
+def find_duplicates(
     store: FunctionStore,
     index: VectorIndex,
     llm: LLM,
     *,
-    scanner: Scanner | None = None,
     threshold: float = 0.85,
-    apply: bool = False,
+    max_pairs: int = 50,
+    workers: int = 8,
+    on_judged: Callable[[Judgment], None] | None = None,
+) -> Findings:
+    """Judge candidate pairs, reusing verdicts already given.
+
+    "different" verdicts and accepted ones are both recorded, so neither is
+    asked again until one of the two functions changes.
+    """
+    pairs = index.candidate_pairs(store, threshold=threshold)[:max_pairs]
+    findings = Findings(pairs=pairs)
+    fresh: list[Pair] = []
+    reused: dict[int, Judgment] = {}
+    for i, pair in enumerate(pairs):
+        cached = store.judged(pair.a, pair.b)
+        if cached is not None and cached["outcome"] == PROPOSED:
+            reused[i] = _from_cache(pair, cached)
+        else:
+            fresh.append(pair)
+
+    new = iter(judge_pairs(llm, fresh, workers=workers))
+    for i, pair in enumerate(pairs):
+        j = reused.get(i) or next(new)
+        if i not in reused and j.error is None:
+            if j.verdict == DIFFERENT:
+                store.record_judgment(pair.a, pair.b, j.verdict, "kept-apart", j.reason)
+            else:
+                detail = {"keep": j.keep.id, "reason": j.reason, "fused_code": j.fused_code}
+                store.record_judgment(pair.a, pair.b, j.verdict, PROPOSED, json.dumps(detail))
+        findings.judgments.append(j)
+        if on_judged:
+            on_judged(j)
+    return findings
+
+
+def _from_cache(pair: Pair, cached: dict[str, str]) -> Judgment:
+    detail = json.loads(cached["detail"])
+    keep, remove = (pair.a, pair.b) if detail["keep"] == pair.a.id else (pair.b, pair.a)
+    return Judgment(pair, cached["verdict"], keep, remove, detail["reason"], detail["fused_code"])
+
+
+# What the confirm callback can answer.
+YES, NO, ALL, QUIT = "yes", "no", "all", "quit"
+
+
+@dataclass
+class MergeEvent:
+    judgment: Judgment
+    outcome: str
+    """merged, declined, refused, stale, syntax-error or tests-failed."""
+    detail: str = ""
+    files: list[str] = field(default_factory=list)
+
+
+@dataclass
+class FixReport:
+    rounds: int = 0
+    events: list[MergeEvent] = field(default_factory=list)
+    stopped: bool = False
+
+    @property
+    def merged(self) -> int:
+        return sum(1 for e in self.events if e.outcome == "merged")
+
+
+def fix(
+    root: str | Path,
+    store: FunctionStore,
+    index: VectorIndex,
+    llm: LLM,
+    scanner: Scanner,
+    *,
+    threshold: float = 0.85,
     test_command: str | None = None,
     max_rounds: int = 10,
     max_pairs: int = 50,
     workers: int = 8,
-    log: Callable[[str], None] = lambda _msg: None,
-) -> RunReport:
-    """Run Midhra until no candidate pair above ``threshold`` is left.
+    confirm: Callable[[Judgment, MergePlan], str] | None = None,
+    on_event: Callable[[MergeEvent], None] | None = None,
+    on_round: Callable[[int, Findings], None] | None = None,
+) -> FixReport:
+    """Merge accepted pairs until a round merges nothing.
 
-    Without ``apply`` it stops after one round and only reports verdicts.
-    With it, each accepted pair is merged by the rewrite tool, checked by
-    ``test_command`` and rolled back if the tests fail. Every outcome is
-    recorded in the store, so a pair is never judged twice unless one of its
-    functions changes.
+    ``confirm`` sees each merge before it happens and answers yes, no, all
+    (yes to the rest) or quit. Without it every safe merge is applied.
     """
-    root = Path(root)
-    scanner = scanner or Scanner(root)
-    report = RunReport()
-
+    report = FixReport()
+    ask = confirm
     for number in range(1, max_rounds + 1):
-        rnd = RoundReport(number)
-        report.rounds.append(rnd)
-
-        scan = scanner.scan(store)
-        log(f"round {number}: scanned {scan.files_scanned} changed files, {len(store)} functions")
-        described = describe_functions(store, llm, workers=workers)
-        rnd.described = described.described
-        if described.described or described.failures:
-            log(f"  described {described.described} functions, {len(described.failures)} failed")
-        index.sync(store)
-
-        pairs: list[Pair] = index.candidate_pairs(store, threshold=threshold)[:max_pairs]
-        rnd.pairs = len(pairs)
-        log(f"  {len(pairs)} candidate pairs at similarity >= {threshold}")
-        if not pairs:
-            break
-
-        rnd.judgments = judge_pairs(llm, pairs, workers=workers)
-        for j in rnd.judgments:
-            a, b = j.pair.a, j.pair.b
-            if j.error:
-                log(f"  ? {a.qualified_name} / {b.qualified_name}: {j.error}")
-                continue
-            if j.verdict == DIFFERENT:
-                store.record_judgment(a, b, j.verdict, "kept-apart", j.reason)
-                continue
-            log(
-                f"  {j.verdict}: keep {j.keep.qualified_name} ({j.keep.path}), "
-                f"remove {j.remove.qualified_name} ({j.remove.path}): {j.reason}"
-            )
-            if not apply:
-                continue
-
-            # Earlier merges this round moved code around: work from fresh records.
+        report.rounds = number
+        prepare(store, index, llm, scanner, workers=workers)
+        findings = find_duplicates(
+            store, index, llm, threshold=threshold, max_pairs=max_pairs, workers=workers
+        )
+        if on_round:
+            on_round(number, findings)
+        merged_this_round = 0
+        for j in findings.accepted:
+            # Earlier merges moved code around: work from fresh records.
             keep, remove = store.get(j.keep.id), store.get(j.remove.id)
             if (
                 keep is None
@@ -107,18 +169,40 @@ def run(
                 or keep.content_hash != j.keep.content_hash
                 or remove.content_hash != j.remove.content_hash
             ):
-                log("    skipped: one of them changed earlier this round")
-                continue
-            outcome = merge(
-                root, store, keep, remove, j.fused_code, test_command=test_command
-            )
-            rnd.merges.append((j, outcome.outcome, outcome.detail))
-            log(f"    {outcome.outcome}: {outcome.detail.splitlines()[-1] if outcome.detail else ''}")
-            if outcome.merged:
+                continue  # paired again next round if still similar
+            event = _merge_one(root, store, j, keep, remove, test_command, ask)
+            if event.outcome == QUIT:
+                report.stopped = True
+                return report
+            if event.outcome == ALL:
+                ask = None
+                event = _merge_one(root, store, j, keep, remove, test_command, None)
+            report.events.append(event)
+            if on_event:
+                on_event(event)
+            if event.outcome == "merged":
+                merged_this_round += 1
                 scanner.scan(store)
-            else:
-                store.record_judgment(keep, remove, j.verdict, outcome.outcome, outcome.detail)
-
-        if not apply or rnd.merged == 0:
+        if merged_this_round == 0:
             break
     return report
+
+
+def _merge_one(root, store, j, keep, remove, test_command, ask) -> MergeEvent:
+    if ask is not None:
+        try:
+            plan = plan_merge(root, store, keep, remove, j.fused_code)
+        except MergeRefused as exc:
+            store.record_judgment(keep, remove, j.verdict, "refused", str(exc))
+            return MergeEvent(j, "refused", str(exc))
+        answer = ask(j, plan)
+        if answer == QUIT:
+            return MergeEvent(j, QUIT)
+        if answer == NO:
+            store.record_judgment(keep, remove, j.verdict, "declined", "declined by user")
+            return MergeEvent(j, "declined")
+        if answer == ALL:
+            return MergeEvent(j, ALL)
+    outcome = merge(root, store, keep, remove, j.fused_code, test_command=test_command)
+    store.record_judgment(keep, remove, j.verdict, outcome.outcome, outcome.detail)
+    return MergeEvent(j, outcome.outcome, outcome.detail, outcome.files)
