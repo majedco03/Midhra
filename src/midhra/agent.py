@@ -13,7 +13,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from midhra.describe import DescribeResult, describe_functions
-from midhra.fuse import MergePlan, MergeRefused, merge, pair_blocker, plan_merge, restore, run_tests
+from midhra.fuse import (
+    MergePlan,
+    MergeRefused,
+    is_shared_body,
+    merge,
+    pair_blocker,
+    plan_join,
+    plan_merge,
+    restore,
+    run_tests,
+    shared_helper_of,
+)
 from midhra.index import Pair, VectorIndex
 from midhra.judge import DIFFERENT, Judgment, judge_pairs
 from midhra.llm import LLM
@@ -271,12 +282,14 @@ def fix(
         for j in findings.accepted:
             if ask is not None:
                 fresh = _fresh(store, j)
-                if fresh is None:
+                target = _join_target(store, j) if fresh is None else None
+                if fresh is None and target is None:
                     continue  # paired again next round if still similar
                 try:
-                    plan = plan_merge(root, store, fresh[0], fresh[1], j.fused_code)
+                    plan = plan_join(root, store, *target) if target else \
+                        plan_merge(root, store, fresh[0], fresh[1], j.fused_code)
                 except MergeRefused as exc:
-                    store.record_judgment(fresh[0], fresh[1], j.verdict, "refused", str(exc))
+                    store.record_judgment(j.keep, j.remove, j.verdict, "refused", str(exc))
                     emit(MergeEvent(j, "refused", str(exc)))
                     continue
                 answer = ask(j, plan)
@@ -285,7 +298,7 @@ def fix(
                     report.stopped = True
                     return _finish(root, store, scanner, report, tester, kept, emit, test_batch)
                 if answer == NO:
-                    store.record_judgment(fresh[0], fresh[1], j.verdict, "declined", "declined by user")
+                    store.record_judgment(j.keep, j.remove, j.verdict, "declined", "declined by user")
                     emit(MergeEvent(j, "declined"))
                     continue
                 if answer == ALL:
@@ -331,6 +344,24 @@ def _fresh(store: FunctionStore, j: Judgment):
     return keep, remove
 
 
+def _join_target(store: FunctionStore, j: Judgment):
+    """(helper, method) when one side of an identical pair became a wrapper around a
+    shared helper earlier in the run and the other side is unchanged."""
+    if j.verdict != "identical" or not is_shared_body(j.keep, j.remove):
+        return None
+    keep, remove = store.get(j.keep.id), store.get(j.remove.id)
+    if keep is None or remove is None:
+        return None
+    if remove.content_hash == j.remove.content_hash and keep.content_hash != j.keep.content_hash:
+        wrapper, member = keep, remove
+    elif keep.content_hash == j.keep.content_hash and remove.content_hash != j.remove.content_hash:
+        wrapper, member = remove, keep
+    else:
+        return None
+    helper = shared_helper_of(store, wrapper)
+    return (helper, member) if helper is not None else None
+
+
 def _merge_batch(root, store, scanner, batch, tester, emit, kept) -> None:
     """Apply ``batch`` untested, run the tests once, and bisect on failure."""
     if not batch:
@@ -339,10 +370,18 @@ def _merge_batch(root, store, scanner, batch, tester, emit, kept) -> None:
     applied: list[tuple[Judgment, object, object, object]] = []
     for j in batch:
         fresh = _fresh(store, j)
+        join = False
         if fresh is None:
-            continue  # paired again next round if still similar
-        keep, remove = fresh
-        outcome = merge(root, store, keep, remove, j.fused_code, test_command=None)
+            target = _join_target(store, j)
+            if target is None:
+                continue  # paired again next round if still similar
+            # One side already shares a helper with a third method: join it.
+            helper, member = target
+            outcome = merge(root, store, helper, member, test_command=None, join=True)
+            keep, remove, join = j.keep, j.remove, True
+        else:
+            keep, remove = fresh
+            outcome = merge(root, store, keep, remove, j.fused_code, test_command=None)
         if not outcome.merged:
             store.record_judgment(keep, remove, j.verdict, outcome.outcome, outcome.detail)
             emit(MergeEvent(j, outcome.outcome, outcome.detail, outcome.files))
