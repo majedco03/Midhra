@@ -32,6 +32,7 @@ from pathlib import Path, PurePosixPath
 
 from tree_sitter import Node
 
+from midhra.config import test_env
 from midhra.languages import language_group, parser_for, spec_for_path
 from midhra.models import FunctionRecord
 from midhra.store import FunctionStore
@@ -770,6 +771,7 @@ def run_tests(root: str | Path, command: str, timeout: float = 1800) -> tuple[bo
             command,
             shell=True,
             cwd=root,
+            env=test_env(),  # never hand the model API key to the project's tests
             capture_output=True,
             text=True,
             timeout=timeout,
