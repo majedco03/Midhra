@@ -78,6 +78,13 @@ def fid(store, name):
 def test_coverage_command_rewrites_common_runners(tmp_path):
     rc = tmp_path / "rc"
     assert "-m coverage run" in coverage_command("python -m unittest", rc)
+    # The project's own interpreter runs coverage, not Midhra's.
+    assert coverage_command("/venv/bin/python3 runtests.py", rc).startswith("/venv/bin/python3 -m")
+    venv = tmp_path / "venv" / "bin"
+    venv.mkdir(parents=True)
+    (venv / "pytest").write_text("#!/x/python\n")
+    (venv / "python").write_text("")
+    assert coverage_command(f"{venv}/pytest -q", rc).startswith(f"{venv}/python -m coverage")
     assert coverage_command("pytest -q tests", rc).endswith("-m pytest -q tests")
     assert coverage_command("cd tests && python runtests.py", rc).startswith("cd tests && ")
     with pytest.raises(Exception, match="don't know"):
