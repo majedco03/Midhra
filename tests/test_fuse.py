@@ -509,3 +509,69 @@ def test_shared_body_refuses_bodies_too_short_to_save_lines(tmp_path):
         """})
     with pytest.raises(MergeRefused, match="too short"):
         plan_merge(tmp_path, store, fn(store, "A.path"), fn(store, "B.path"))
+
+
+def test_same_class_name_in_two_modules_shares_one_body(tmp_path):
+    body = """
+        class Operations:
+            def convert(self, value):
+                if value is None:
+                    return None
+                text = str(value).strip()
+                parts = text.split("-")
+                return "".join(parts)
+        """
+    files = {
+        "backends/__init__.py": "",
+        "backends/sqlite.py": body,
+        "backends/postgres.py": body,
+        "check.py": """
+            from backends.postgres import Operations as P
+            from backends.sqlite import Operations as S
+            assert P().convert(" a-b ") == S().convert("a-b") == "ab"
+            """,
+    }
+    store = project(tmp_path, files)
+    keep = next(f for f in store if f.path == "backends/sqlite.py" and f.name == "convert")
+    remove = next(f for f in store if f.path == "backends/postgres.py" and f.name == "convert")
+    out = merge(tmp_path, store, keep, remove, test_command=f"{sys.executable} check.py")
+    assert out.merged, out.detail
+    assert "both methods now call" in out.detail
+
+
+def test_a_group_of_identical_methods_shares_one_helper(tmp_path):
+    from fakes import FakeLLM, fake_embedder
+    from midhra.agent import fix
+    from midhra.index import VectorIndex
+
+    method = """
+        class {name}:
+            def render(self, rows):
+                out = []
+                for row in rows:
+                    if row is not None:
+                        out.append(str(row).strip())
+                return ", ".join(out)
+        """
+    files = {"pkg/__init__.py": ""}
+    for name in ("Alpha", "Beta", "Gamma"):
+        files[f"pkg/{name.lower()}.py"] = method.format(name=name)
+    files["check.py"] = """
+        from pkg.alpha import Alpha
+        from pkg.beta import Beta
+        from pkg.gamma import Gamma
+        for cls in (Alpha, Beta, Gamma):
+            assert cls().render([" a", None, 2]) == "a, 2"
+        """
+    store = project(tmp_path, files)
+    same = {"verdict": "identical", "keep": "A", "reason": "same"}
+    llm = FakeLLM({frozenset({"render"}): same})
+    index = VectorIndex(tmp_path / "chroma", embedder=fake_embedder)
+    scanner = Scanner(tmp_path, use_gitignore=False)
+    report = fix(tmp_path, store, index, llm, scanner, threshold=0.75,
+                 test_command=f"{sys.executable} check.py", test_batch=5)
+    assert report.merged >= 2, [(e.outcome, e.detail) for e in report.events]
+    helpers = [f for f in store if f.name.startswith("_shared_render")]
+    assert len(helpers) == 1
+    for name in ("alpha", "beta", "gamma"):
+        assert f"{helpers[0].name}(self, rows)" in read(tmp_path, f"pkg/{name}.py")
