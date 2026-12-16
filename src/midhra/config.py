@@ -27,6 +27,7 @@ _ENV = {
     "embed_model": "MIDHRA_EMBED_MODEL",
     "test_command": "MIDHRA_TEST_CMD",
     "requests_per_minute": "MIDHRA_RPM",
+    "reasoning": "MIDHRA_REASONING",
 }
 
 
@@ -39,6 +40,8 @@ class Config:
     threshold: float = 0.85
     workers: int = 8
     requests_per_minute: float | None = None
+    reasoning: str | None = None
+    """off, low, medium or high; None leaves the model's default."""
     exclude: tuple[str, ...] = ()
 
     @classmethod

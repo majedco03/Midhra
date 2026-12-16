@@ -94,3 +94,22 @@ def test_check_key_against_a_server(monkeypatch):
     finally:
         server.shutdown()
     assert check_key("x", "http://localhost:11434/v1")[0] is None
+
+
+def test_reasoning_setting_maps_to_the_provider():
+    import pytest
+    from midhra.llm import LLMError, LLMSettings, request_extras
+
+    router = LLMSettings(model="m", base_url="https://openrouter.ai/api/v1")
+    assert request_extras(router) == {"usage": {"include": True}}
+    router.reasoning = "off"
+    assert request_extras(router)["reasoning"] == {"enabled": False}
+    router.reasoning = "low"
+    assert request_extras(router)["reasoning"] == {"effort": "low"}
+    other = LLMSettings(model="m", base_url="http://localhost:11434/v1", reasoning="high")
+    assert request_extras(other) == {"reasoning_effort": "high"}
+    other.reasoning = "off"
+    assert request_extras(other) == {}
+    other.reasoning = "max"
+    with pytest.raises(LLMError):
+        request_extras(other)

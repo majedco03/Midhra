@@ -56,7 +56,7 @@ Other commands: `midhra list` (functions found), `midhra show <id>` (one functio
 - **OpenRouter.** Run `midhra key` and paste your key at the hidden prompt. It checks the key with OpenRouter (no tokens spent) and saves it as `OPENROUTER_API_KEY` in the repo's `.env`, readable only by you and ignored by git. `midhra key --check` tests the saved key, `midhra key --remove` deletes it, and `echo $KEY | midhra key --stdin` works in scripts. Models ending in `:free` cost nothing but are rate limited, so also set `MIDHRA_RPM=15`.
 - **Ollama.** Fully local and free: `ollama pull qwen2.5-coder:7b`, then `midhra init --provider ollama`.
 
-API keys only ever come from the environment or `.env`, never from the config file. Environment variables override the config: `MIDHRA_MODEL`, `MIDHRA_BASE_URL`, `MIDHRA_API_KEY` (or `OPENROUTER_API_KEY`, `OPENAI_API_KEY`), `MIDHRA_EMBED_MODEL`, `MIDHRA_TEST_CMD`, `MIDHRA_RPM`. So do flags such as `--model` and `--threshold`.
+API keys only ever come from the environment or `.env`, never from the config file. Environment variables override the config: `MIDHRA_MODEL`, `MIDHRA_BASE_URL`, `MIDHRA_API_KEY` (or `OPENROUTER_API_KEY`, `OPENAI_API_KEY`), `MIDHRA_EMBED_MODEL`, `MIDHRA_TEST_CMD`, `MIDHRA_RPM`, `MIDHRA_REASONING`. So do flags such as `--model` and `--threshold`.
 
 Embeddings never go through the API. They run locally with a Hugging Face model through sentence-transformers, `BAAI/bge-small-en-v1.5` by default (downloaded once from the Hub, about 130 MB, then cached). Choose another with `MIDHRA_EMBED_MODEL` or `--embed-model`, e.g. `sentence-transformers/all-MiniLM-L6-v2` (smaller) or `BAAI/bge-base-en-v1.5` (better, slower). Changing the model re-embeds everything.
 
@@ -72,6 +72,8 @@ with FunctionStore("midhra.db") as store:
     for fn in store.find(language="python", described=False):
         print(fn.qualified_name, fn.path, fn.start_line)
 ```
+
+Thinking models write a hidden reasoning trace before every answer, which can make each call ten times slower. Describing and judging functions rarely needs it, so pick a non-reasoning model, or turn thinking off with `--reasoning off` (or `reasoning = "off"` in the config, or `MIDHRA_REASONING=off`). `low`, `medium` and `high` set the effort for models that support it.
 
 ## The rewrite tool
 

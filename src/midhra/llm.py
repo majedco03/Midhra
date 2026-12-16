@@ -11,7 +11,12 @@ base URL            ``MIDHRA_BASE_URL``                        ``https://openrou
 API key             ``MIDHRA_API_KEY`` (or ``OPENROUTER_API_KEY``,
                     ``OPENAI_API_KEY``)                        none; not needed for Ollama
 model               ``MIDHRA_MODEL``                           none; required
+reasoning           ``MIDHRA_REASONING`` (off/low/medium/high)  the model's default
 ==================  =========================================  ===========================
+
+Thinking models write a hidden reasoning trace before every answer, which makes
+each call many times slower. Describing and judging a function rarely needs it,
+so ``reasoning = "off"`` is usually the fastest setting that still works.
 """
 
 from __future__ import annotations
@@ -47,6 +52,8 @@ class LLMSettings:
     max_retries: int = 6
     requests_per_minute: float | None = None
     """Client-side rate limit, for free tiers (OpenRouter ``:free`` models allow ~20/min)."""
+    reasoning: str | None = None
+    """``off``, ``low``, ``medium`` or ``high``; None keeps the model's default."""
 
     @classmethod
     def from_env(cls, **overrides: Any) -> LLMSettings:
@@ -59,11 +66,32 @@ class LLMSettings:
             or env.get("OPENROUTER_API_KEY")
             or env.get("OPENAI_API_KEY"),
             requests_per_minute=float(rpm) if rpm else None,
+            reasoning=env.get("MIDHRA_REASONING") or None,
         )
         for key, value in overrides.items():
             if value is not None:
                 setattr(settings, key, value)
         return settings
+
+
+REASONING_LEVELS = ("off", "low", "medium", "high")
+
+
+def request_extras(settings: LLMSettings) -> dict[str, Any]:
+    """Provider-specific fields for the request body."""
+    extra: dict[str, Any] = {}
+    openrouter = "openrouter.ai" in (settings.base_url or DEFAULT_BASE_URL)
+    if openrouter:
+        extra["usage"] = {"include": True}  # OpenRouter then reports the cost
+    level = (settings.reasoning or "").strip().lower()
+    if level:
+        if level not in REASONING_LEVELS:
+            raise LLMError(f"reasoning must be one of {', '.join(REASONING_LEVELS)}, not {level!r}")
+        if openrouter:
+            extra["reasoning"] = {"enabled": False} if level == "off" else {"effort": level}
+        elif level != "off":
+            extra["reasoning_effort"] = level  # OpenAI and most compatible servers
+    return extra
 
 
 class OpenAICompatibleLLM:
@@ -104,9 +132,7 @@ class OpenAICompatibleLLM:
 
     def complete(self, system: str, user: str, *, max_tokens: int = 1024) -> str:
         self._throttle()
-        extra = {}
-        if "openrouter.ai" in (self.settings.base_url or DEFAULT_BASE_URL):
-            extra = {"usage": {"include": True}}  # OpenRouter then reports the cost
+        extra = request_extras(self.settings)
         response = self._client.chat.completions.create(
             model=self.settings.model,
             messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],

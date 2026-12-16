@@ -65,7 +65,8 @@ def _root(args: argparse.Namespace) -> Path:
 
 def _config(args: argparse.Namespace) -> Config:
     cfg = Config.load(_root(args))
-    for name in ("model", "base_url", "embed_model", "threshold", "workers", "test_command"):
+    for name in ("model", "base_url", "embed_model", "threshold", "workers", "test_command",
+                 "reasoning"):
         value = getattr(args, name, None)
         if value is not None:
             setattr(cfg, name, value)
@@ -100,7 +101,8 @@ def _llm(cfg: Config):
     if not cfg.model:
         raise CliError("No model is set. Run [bold]midhra init[/] first, or pass --model.")
     settings = LLMSettings.from_env(
-        model=cfg.model, base_url=cfg.base_url, requests_per_minute=cfg.requests_per_minute
+        model=cfg.model, base_url=cfg.base_url, requests_per_minute=cfg.requests_per_minute,
+        reasoning=cfg.reasoning,
     )
     if "localhost" not in (settings.base_url or "") and not settings.api_key:
         raise CliError(
@@ -785,6 +787,8 @@ def build_parser() -> argparse.ArgumentParser:
         g.add_argument("--base-url", help="OpenAI-compatible API URL")
         g.add_argument("--embed-model", help="local Hugging Face embedding model")
         g.add_argument("--workers", type=int, help="parallel LLM calls (default 8)")
+        g.add_argument("--reasoning", choices=["off", "low", "medium", "high"],
+                       help="thinking effort for reasoning models; off is much faster")
 
     def pair_opts(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--threshold", type=float,
