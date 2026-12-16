@@ -199,3 +199,41 @@ def test_decisions_judge_maps_choices_and_asks_chat_for_fused_code(monkeypatch):
     answers["verdict"] = {"type": "refusal"}
     j = judge_pair(judge, pair)
     assert j.verdict == "different" and j.error
+
+
+def test_local_decisions_judge_batches_pairs(monkeypatch):
+    from midhra.decisions import QUESTIONS, LocalDecisionsJudge
+    from midhra.index import Pair
+    from midhra.judge import judge_pairs
+    from midhra.models import FunctionRecord
+
+    def rec(name):
+        return FunctionRecord(id=name, name=name, qualified_name=name, kind="function",
+                              language="python", path="m.py", start_line=1, end_line=2,
+                              start_byte=0, end_byte=10, signature=f"def {name}(x):",
+                              code=f"def {name}(x):\n    return x + 1\n", parent=None,
+                              content_hash=name, body_hash="b")
+
+    class FakeModel:
+        def __init__(self):
+            self.batches = []
+
+        def system_one_batch(self, items):
+            self.batches.append(len(items))
+            assert all(q is QUESTIONS for _, q in items)
+            return [{"answers": {"verdict": {"type": "choice", "choice": "identical"},
+                                 "keep": {"type": "choice", "choice": "B"}},
+                     "usage": {"input_tokens": 10}} for _ in items]
+
+        def system_one(self, state, questions):
+            return {"answers": {"verdict": {"type": "choice", "choice": "different"}}}
+
+    judge = LocalDecisionsJudge("LiquidAI/d1-3B", batch_size=2)
+    judge._model = FakeModel()
+    pairs = [Pair(rec(f"a{i}"), rec(f"b{i}"), 0.99, "embedding") for i in range(5)]
+    out = judge_pairs(judge, pairs)
+    assert judge._model.batches == [2, 2, 1]
+    assert [j.verdict for j in out] == ["identical"] * 5
+    assert out[0].keep.name == "b0"
+    assert judge.usage["calls"] == 5 and judge.usage["prompt_tokens"] == 50
+    assert judge.decide({}, QUESTIONS)["verdict"]["choice"] == "different"

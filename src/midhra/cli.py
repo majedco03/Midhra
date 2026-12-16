@@ -100,9 +100,16 @@ def _index(root: Path, cfg: Config):
 
 def _judge(cfg: Config, describer):
     """The pair judge: a decisions model when ``judge_model`` names one, else a chat model."""
-    from midhra.decisions import DecisionsJudge, is_decisions_model
+    from midhra.decisions import (
+        LOCAL_PREFIX,
+        DecisionsJudge,
+        LocalDecisionsJudge,
+        is_decisions_model,
+    )
     from midhra.llm import LLMSettings
 
+    if cfg.judge_model and cfg.judge_model.startswith(LOCAL_PREFIX):
+        return LocalDecisionsJudge(cfg.judge_model[len(LOCAL_PREFIX):], chat=describer)
     if not is_decisions_model(cfg.judge_model):
         return _llm(cfg, "judge")
     settings = LLMSettings.from_env(model=cfg.judge_model, base_url=cfg.base_url,
