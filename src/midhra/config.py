@@ -28,6 +28,11 @@ _ENV = {
     "test_command": "MIDHRA_TEST_CMD",
     "requests_per_minute": "MIDHRA_RPM",
     "reasoning": "MIDHRA_REASONING",
+    "judge_model": "MIDHRA_JUDGE_MODEL",
+    "judge_reasoning": "MIDHRA_JUDGE_REASONING",
+    "judge_base_url": "MIDHRA_JUDGE_BASE_URL",
+    "workers": "MIDHRA_WORKERS",
+    "scoped_test_command": "MIDHRA_SCOPED_TEST_CMD",
 }
 
 
@@ -38,10 +43,25 @@ class Config:
     embed_model: str | None = None
     test_command: str | None = None
     threshold: float = 0.85
-    workers: int = 8
+    workers: int = 32
+    """Parallel model calls. Lowered automatically while the provider rate-limits."""
     requests_per_minute: float | None = None
     reasoning: str | None = None
     """off, low, medium or high; None leaves the model's default."""
+    judge_model: str | None = None
+    """A fast model for the pair verdicts; None uses ``model`` for both steps.
+    Several decisions models, comma separated, share the pairs between them."""
+    judge_base_url: str | None = None
+    """Where the judge is served, such as a self-hosted decisions server;
+    None uses ``base_url``."""
+    judge_reasoning: str | None = None
+    """Reasoning for the judge model; None uses ``reasoning``."""
+    scoped_test_command: str | None = None
+    """The test command with ``{tests}`` for test labels, to run only the tests a
+    batch of merges can affect (see ``midhra testmap``)."""
+    test_map_command: str | None = None
+    """A command that runs the suite under coverage with per-test contexts, when
+    Midhra can't derive one from ``test_command``."""
     exclude: tuple[str, ...] = ()
 
     @classmethod
@@ -62,6 +82,8 @@ class Config:
                 value: object = os.environ[var]
                 if key == "requests_per_minute":
                     value = float(value)  # type: ignore[arg-type]
+                elif key == "workers":
+                    value = int(value)  # type: ignore[arg-type]
                 setattr(cfg, key, value)
         return cfg
 
@@ -115,6 +137,27 @@ def load_dotenv(path: str | Path) -> list[str]:
             os.environ[key] = value
             loaded.append(key)
     return loaded
+
+
+_SECRET_VARS = ("MIDHRA_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY")
+
+
+def test_env(environ: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment for the project's own commands (tests, coverage), minus Midhra's.
+
+    The project's test code must never see the model API key: it could read or
+    spend it, and its presence can change what the tests do. Removes Midhra's
+    key variables, every ``MIDHRA_*`` setting, and any other variable holding
+    the same value as one of the keys (a key saved under another name in .env).
+    """
+    env = dict(os.environ if environ is None else environ)
+    secrets = {env[v] for v in _SECRET_VARS if env.get(v)}
+    for name in list(env):
+        if name.startswith("MIDHRA_") or name in _SECRET_VARS or (
+            secrets and env[name] in secrets
+        ):
+            del env[name]
+    return env
 
 
 def ensure_gitignored(root: str | Path, entries: tuple[str, ...] = (".midhra/", ".env")) -> list[str]:

@@ -29,6 +29,7 @@ dependencies = [
     "chromadb>=0.5",
     "sentence-transformers>=3.0",
     "rich>=13",
+    "coverage>=7.10",
     "tomli>=2; python_version < '3.11'",
 ]
 

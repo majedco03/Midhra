@@ -149,3 +149,121 @@ def test_describe_retries_short_answers(store):
 
     assert describe_functions(store, Terse()).described == 1
     assert store.find()[0].description == "Adds one to the given number."
+
+
+def test_decisions_judge_maps_choices_and_asks_chat_for_fused_code(monkeypatch):
+    from fakes import FakeLLM
+    from midhra.decisions import DecisionsJudge, is_decisions_model
+    from midhra.index import Pair
+    from midhra.judge import judge_pair
+    from midhra.llm import LLMSettings
+    from midhra.models import FunctionRecord
+
+    assert is_decisions_model("google/gemini-decision-2")
+    assert is_decisions_model("liquid/d1.3-ultra")
+    assert not is_decisions_model("liquid/lfm-2.5-24b-a2b")
+    assert not is_decisions_model("qwen/qwen4-35b-a3b")
+
+    def rec(name):
+        return FunctionRecord(id=name, name=name, qualified_name=name, kind="function",
+                              language="python", path="m.py", start_line=1, end_line=2,
+                              start_byte=0, end_byte=10, signature=f"def {name}(x):",
+                              code=f"def {name}(x):\n    return x + 1\n", parent=None,
+                              content_hash=name, body_hash="b")
+
+    pair = Pair(rec("a"), rec("b"), 0.99, "embedding")
+    judge = DecisionsJudge(LLMSettings(model="google/gemini-decision-2", api_key="k"),
+                           chat=FakeLLM({frozenset({"a", "b"}): {
+                               "verdict": "fusable", "keep": "B", "reason": "r",
+                               "fused_code": "def b(x, y=0):\n    return x + 1 + y\n"}}))
+    answers = {"verdict": {"type": "choice", "choice": "identical",
+                           "probabilities": {"identical": 0.9}},
+               "keep": {"type": "choice", "choice": "B"}}
+    sent = []
+
+    def decide(state, questions):
+        sent.append((state, questions))
+        return answers
+
+    monkeypatch.setattr(judge, "decide", decide)
+    j = judge_pair(judge, pair)
+    assert (j.verdict, j.keep.name, j.remove.name) == ("identical", "b", "a")
+    assert "p=0.90" in j.reason
+    assert set(sent[0][1]) == {"verdict", "keep"}
+    assert "return x + 1" in sent[0][0]["function_A"]["code"]
+
+    answers["verdict"] = {"type": "choice", "choice": "fusable"}
+    j = judge_pair(judge, pair)
+    assert j.verdict == "fusable" and "y=0" in j.fused_code
+
+    answers["verdict"] = {"type": "refusal"}
+    j = judge_pair(judge, pair)
+    assert j.verdict == "different" and j.error
+
+
+def test_local_decisions_judge_batches_pairs(monkeypatch):
+    from midhra.decisions import QUESTIONS, LocalDecisionsJudge
+    from midhra.index import Pair
+    from midhra.judge import judge_pairs
+    from midhra.models import FunctionRecord
+
+    def rec(name):
+        return FunctionRecord(id=name, name=name, qualified_name=name, kind="function",
+                              language="python", path="m.py", start_line=1, end_line=2,
+                              start_byte=0, end_byte=10, signature=f"def {name}(x):",
+                              code=f"def {name}(x):\n    return x + 1\n", parent=None,
+                              content_hash=name, body_hash="b")
+
+    class FakeModel:
+        def __init__(self):
+            self.batches = []
+
+        def system_one_batch(self, items):
+            self.batches.append(len(items))
+            assert all(q is QUESTIONS for _, q in items)
+            return [{"answers": {"verdict": {"type": "choice", "choice": "identical"},
+                                 "keep": {"type": "choice", "choice": "B"}},
+                     "usage": {"input_tokens": 10}} for _ in items]
+
+        def system_one(self, state, questions):
+            return {"answers": {"verdict": {"type": "choice", "choice": "different"}}}
+
+    judge = LocalDecisionsJudge("LiquidAI/d1-3B", batch_size=2)
+    judge._model = FakeModel()
+    pairs = [Pair(rec(f"a{i}"), rec(f"b{i}"), 0.99, "embedding") for i in range(5)]
+    out = judge_pairs(judge, pairs)
+    assert judge._model.batches == [2, 2, 1]
+    assert [j.verdict for j in out] == ["identical"] * 5
+    assert out[0].keep.name == "b0"
+    assert judge.usage["calls"] == 5 and judge.usage["prompt_tokens"] == 50
+    assert judge.decide({}, QUESTIONS)["verdict"]["choice"] == "different"
+
+
+def test_judge_lanes_share_pairs_and_retry_on_next_lane():
+    from midhra.decisions import JudgeLanes
+    from midhra.index import Pair
+    from midhra.judge import judge_pairs
+    from midhra.judge import Judgment
+
+    class Lane:
+        def __init__(self, name, fail=False):
+            self.name, self.fail, self.seen = name, fail, []
+            self.usage = {"calls": 0, "cost": 0.0}
+            self.notes = [f"{name} note"]
+
+        def judge(self, pair):
+            self.seen.append(pair)
+            self.usage["calls"] += 1
+            self.usage["cost"] += 0.5
+            if self.fail:
+                return Judgment(pair, "different", pair.a, pair.b, "", None, error="429")
+            return Judgment(pair, "identical", pair.a, pair.b, self.name)
+
+    good, bad = Lane("good"), Lane("bad", fail=True)
+    lanes = JudgeLanes([good, bad])
+    pairs = [Pair(object(), object(), 0.9, "embedding") for _ in range(4)]
+    out = judge_pairs(lanes, pairs, workers=1)
+    assert all(j.verdict == "identical" and not j.error for j in out)
+    assert len(bad.seen) >= 2 and len(good.seen) >= 4
+    assert lanes.usage["calls"] == len(good.seen) + len(bad.seen)
+    assert lanes.notes == ["good note", "bad note"]

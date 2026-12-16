@@ -32,6 +32,7 @@ from pathlib import Path, PurePosixPath
 
 from tree_sitter import Node
 
+from midhra.config import test_env
 from midhra.languages import language_group, parser_for, spec_for_path
 from midhra.models import FunctionRecord
 from midhra.store import FunctionStore
@@ -79,6 +80,8 @@ class MergePlan:
     references: int = 0
     """How many references to the removed function were renamed or re-imported."""
     helper: str | None = None
+    alias: str | None = None
+    """The removed name, kept as an alias of the kept function (Python, same file)."""
     mode: str = "replace"
     """``replace`` (delete one, redirect callers) or ``shared-body`` (both stay as
     wrappers around one helper)."""
@@ -96,6 +99,8 @@ class MergeOutcome:
     files: list[str] = field(default_factory=list)
     backups: dict[str, bytes] = field(default_factory=dict, repr=False)
     """Original contents of the changed files, for :func:`restore`."""
+    touched: list[str] = field(default_factory=list)
+    """Ids of the functions the merge edited (before it), to pick the tests that cover them."""
 
 
 # -- planning ---------------------------------------------------------------
@@ -112,6 +117,9 @@ def merge_blocker(store: FunctionStore, keep: FunctionRecord, remove: FunctionRe
         return "the functions are in languages that cannot call each other"
     if (keep.parent is None) != (remove.parent is None) or keep.kind != remove.kind:
         return f"cannot merge a {remove.kind} into a {keep.kind}"
+    if _coincidental(keep, remove):
+        return (f"{keep.name} and {remove.name} are different public names whose one-line "
+                "bodies only agree today; merged, a change to one would change both")
     if is_shared_body(keep, remove):
         # Both methods stay; no call site changes, so names don't matter.
         return _shared_body_too_small(keep, remove)
@@ -144,8 +152,40 @@ def is_shared_body(keep: FunctionRecord, remove: FunctionRecord) -> bool:
     return (
         keep.language == remove.language == "python"
         and keep.kind == remove.kind == "method"
-        and keep.parent != remove.parent
+        # A Python class lives in one file: two classes with the same name in
+        # different modules (one DatabaseOperations per database backend) are
+        # different classes.
+        and (keep.parent != remove.parent or keep.path != remove.path)
     )
+
+
+def _coincidental(keep: FunctionRecord, remove: FunctionRecord) -> bool:
+    """Two public, differently named one-line methods that take no arguments,
+    such as two feature flags that both ``return True`` or two getters that
+    read the same attribute today.
+
+    The names say they mean different things; tying them together would make a
+    later change to one silently change the other.
+    """
+    return (
+        keep.name != remove.name
+        and _takes_nothing(keep)
+        and _takes_nothing(remove)
+        and not keep.name.startswith("_")
+        and not remove.name.startswith("_")
+        and _body_lines(keep) <= 1
+        and _body_lines(remove) <= 1
+    )
+
+
+_NO_PARAMS = re.compile(r"\(\s*(?:(?:self|cls|this)\s*(?::[^,)]*)?)?\s*,?\s*\)")
+
+
+def _takes_nothing(fn: FunctionRecord) -> bool:
+    """A property, flag or getter: no parameters besides self/cls."""
+    sig = " ".join(l for l in (fn.signature or "").splitlines()
+                   if not l.lstrip().startswith("@"))
+    return fn.kind == "method" and bool(_NO_PARAMS.search(sig))
 
 
 def _body_lines(fn: FunctionRecord) -> int:
@@ -267,6 +307,24 @@ def plan_merge(
             indent = ""
         plan.add(keep.path, Edit(keep.start_byte, keep.end_byte, _reindent(fused_code, indent)))
         reserved.setdefault(keep.path, []).append((keep.start_byte, keep.end_byte))
+
+    # 2b. keep the removed name as an alias of the kept one. Code can reach a
+    # function by a name built at run time (getattr(self, f"completions_{cmd}"),
+    # registries, plugin hooks) where no rewrite can see it; the alias keeps
+    # those lookups working while the duplicate body is still gone.
+    if group == "python" and keep.name != remove.name and keep.path == remove.path:
+        ksrc = sources[keep.path]
+        nl = ksrc.find(b"\n", keep.end_byte)
+        kend = len(ksrc) if nl == -1 else nl + 1
+        line_start = ksrc.rfind(b"\n", 0, keep.start_byte) + 1
+        indent = ksrc[line_start : keep.start_byte].decode()
+        if indent.strip():
+            indent = ""
+        alias = f"\n{indent}{remove.name} = {keep.name}\n".encode()
+        if nl == -1:
+            alias = b"\n" + alias
+        plan.add(keep.path, Edit(kend, kend, alias))
+        plan.alias = remove.name
 
     # 3 and 4. references
     old, new = remove.name.encode(), keep.name.encode()
@@ -458,22 +516,7 @@ def _plan_shared_body(
     plan = MergePlan(keep, remove)
 
     def wrapper(data: bytes, fn: Node, shape, local_import: str = "") -> bytes:
-        body = fn.child_by_field_name("body")
-        colon = next(c for c in fn.children if c.type == ":")
-        header = data[fn.start_byte : colon.end_byte].decode()
-        line_start = data.rfind(b"\n", 0, body.start_byte) + 1
-        indent = re.match(r"[ \t]*", data[line_start:].decode()).group(0)
-        if body.start_point[0] == fn.start_point[0]:  # one-line def
-            def_line_start = data.rfind(b"\n", 0, fn.start_byte) + 1
-            indent = data[def_line_start : fn.start_byte].decode() + "    "
-        args = _forward(shape)
-        if needs_class:
-            args = "__class__, " + args
-        call = f"{helper}({args})"
-        # A cross-module helper is imported inside the wrapper, at call time:
-        # a top-level import could close an import cycle between the modules.
-        lead = f"\n{indent}{local_import}" if local_import else ""
-        return f"{header}{lead}\n{indent}return {'await ' if is_async else ''}{call}".encode()
+        return _wrapper(data, fn, shape, helper, is_async, needs_class, local_import)
 
     plan.add(keep.path, Edit(kfn.start_byte, kfn.end_byte, wrapper(kdata, kfn, kshape)))
     local_import = ""
@@ -492,6 +535,100 @@ def _plan_shared_body(
     plan.references = 2
     plan.mode = "shared-body"
     plan.helper = helper
+    return plan
+
+
+def _wrapper(data: bytes, fn: Node, shape, helper: str, is_async: bool, needs_class: bool,
+             local_import: str = "") -> bytes:
+    """The method ``fn`` rewritten as a one-line call to the shared ``helper``."""
+    body = fn.child_by_field_name("body")
+    colon = next(c for c in fn.children if c.type == ":")
+    header = data[fn.start_byte : colon.end_byte].decode()
+    line_start = data.rfind(b"\n", 0, body.start_byte) + 1
+    indent = re.match(r"[ \t]*", data[line_start:].decode()).group(0)
+    if body.start_point[0] == fn.start_point[0]:  # one-line def
+        def_line_start = data.rfind(b"\n", 0, fn.start_byte) + 1
+        indent = data[def_line_start : fn.start_byte].decode() + "    "
+    args = _forward(shape)
+    if needs_class:
+        args = "__class__, " + args
+    call = f"{helper}({args})"
+    # A cross-module helper is imported inside the wrapper, at call time:
+    # a top-level import could close an import cycle between the modules.
+    lead = f"\n{indent}{local_import}" if local_import else ""
+    return f"{header}{lead}\n{indent}return {'await ' if is_async else ''}{call}".encode()
+
+
+_CALLS_HELPER = re.compile(r"return (?:await )?(_shared_\w+)\(")
+
+
+def shared_helper_of(store: FunctionStore, wrapper: FunctionRecord) -> FunctionRecord | None:
+    """The ``_shared_…`` helper a wrapper Midhra wrote delegates to, if it is one."""
+    m = _CALLS_HELPER.search(wrapper.code)
+    if not m or wrapper.extra.get("trivial") is not True:
+        return None
+    found = [f for f in store.find(name=m.group(1)) if f.name == m.group(1) and f.parent is None]
+    if len(found) > 1:
+        same = [f for f in found if f.path == wrapper.path]
+        imported = re.search(rf"from ([\w.]+) import {re.escape(m.group(1))}\b", wrapper.code)
+        if not same and imported:
+            mod = imported.group(1).lstrip(".").replace(".", "/")
+            same = [f for f in found if f.path.endswith(mod + ".py")]
+        found = same
+    return found[0] if len(found) == 1 else None
+
+
+def plan_join(
+    root: str | Path, store: FunctionStore, helper: FunctionRecord, member: FunctionRecord
+) -> MergePlan:
+    """Make ``member`` one more wrapper around an existing shared ``helper``.
+
+    A group of identical methods (one ``as_oracle`` per expression class) is
+    merged pair by pair. Once the first pair shares a helper, each further
+    member joins that helper instead of starting a new one.
+    """
+    from midhra.languages import spec_by_name
+
+    root = Path(root)
+    if member.language != "python" or member.kind != "method":
+        raise MergeRefused("only Python methods can join a shared helper")
+    known = store.file_hashes()
+    data = (root / member.path).read_bytes()
+    hdata = (root / helper.path).read_bytes()
+    for path, d in ((member.path, data), (helper.path, hdata)):
+        if hashlib.sha256(d).hexdigest() != known.get(path):
+            raise MergeRefused(f"{path} changed since the last scan")
+    if data[member.start_byte : member.end_byte].decode("utf-8", "replace") != member.code:
+        raise MergeRefused(f"{member.qualified_name} is not where the store says it is")
+    parser = parser_for(spec_by_name("python"))
+    tree, htree = parser.parse(data), parser.parse(hdata)
+    fn = _function_node(tree.root_node, member.start_byte)
+    hfn = _function_node(htree.root_node, helper.start_byte)
+    shape = _param_shape(fn.child_by_field_name("parameters"), data)
+    hshape = _param_shape(hfn.child_by_field_name("parameters"), hdata)
+    needs_class = bool(hshape) and hshape[0] == ("positional", "__class__")
+    if needs_class:
+        hshape = hshape[1:]
+    if [k for k, _ in shape] != [k for k, _ in hshape] or \
+            [n for k, n in shape if k == "keyword"] != [n for k, n in hshape if k == "keyword"]:
+        raise MergeRefused("the method's parameters don't match the shared helper's")
+    text = member.code
+    if re.search(r"\.__[A-Za-z0-9]\w*(?<!__)\b", text):
+        raise MergeRefused("the method uses name-mangled __private attributes")
+    saved = _body_lines(member) - 1 - (1 if member.path != helper.path else 0)
+    if saved < 1:
+        raise MergeRefused("the body is too short for joining the shared helper to save lines")
+    local_import = ""
+    if member.path != helper.path:
+        local_import = f"from {_import_source(member.path, helper.path)} import {helper.name}"
+    is_async = any(c.type == "async" for c in hfn.children)
+    plan = MergePlan(helper, member)
+    plan.add(member.path, Edit(fn.start_byte, fn.end_byte,
+                               _wrapper(data, fn, shape, helper.name, is_async, needs_class,
+                                        local_import)))
+    plan.references = 1
+    plan.mode = "shared-body"
+    plan.helper = helper.name
     return plan
 
 
@@ -663,6 +800,18 @@ def preview(root: str | Path, plan: MergePlan) -> list[tuple[str, str, str]]:
     return out
 
 
+def touched_functions(store: FunctionStore, plan: MergePlan) -> list[str]:
+    """Ids of the stored functions that any edit of ``plan`` falls inside or overlaps."""
+    ids = {plan.keep.id, plan.remove.id}
+    for path, edits in plan.edits.items():
+        fns = store.find(path=path)
+        for e in edits:
+            for f in fns:
+                if f.start_byte <= e.end and e.start <= f.end_byte:
+                    ids.add(f.id)
+    return sorted(ids)
+
+
 def restore(root: str | Path, backups: dict[str, bytes]) -> None:
     for path, data in backups.items():
         (Path(root) / path).write_bytes(data)
@@ -674,6 +823,7 @@ def run_tests(root: str | Path, command: str, timeout: float = 1800) -> tuple[bo
             command,
             shell=True,
             cwd=root,
+            env=test_env(),  # never hand the model API key to the project's tests
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -691,15 +841,22 @@ def merge(
     fused_code: str | None = None,
     *,
     test_command: str | None = None,
+    join: bool = False,
 ) -> MergeOutcome:
-    """Plan, apply, verify. Leaves the code base unchanged unless everything passes."""
+    """Plan, apply, verify. Leaves the code base unchanged unless everything passes.
+
+    With ``join``, ``keep`` is an existing shared helper and ``remove`` becomes
+    one more wrapper around it (see :func:`plan_join`).
+    """
     try:
-        plan = plan_merge(root, store, keep, remove, fused_code)
+        plan = plan_join(root, store, keep, remove) if join else \
+            plan_merge(root, store, keep, remove, fused_code)
     except MergeRefused as exc:
         return MergeOutcome(False, "refused", str(exc))
     except (OSError, KeyError) as exc:
         return MergeOutcome(False, "stale", f"{type(exc).__name__}: {exc}")
 
+    touched = touched_functions(store, plan)
     backups = apply_plan(root, plan)
     files = sorted(backups)
     for path in files:
@@ -716,8 +873,12 @@ def merge(
         if not ok:
             restore(root, backups)
             return MergeOutcome(False, "tests-failed", output, files)
-    if plan.mode == "shared-body":
+    if join:
+        detail = f"now also calls {plan.helper}"
+    elif plan.mode == "shared-body":
         detail = f"both methods now call {plan.helper}"
     else:
         detail = f"{plan.references} reference(s) updated in {len(files)} file(s)"
-    return MergeOutcome(True, "merged", detail, files, backups)
+        if plan.alias:
+            detail += f"; {plan.alias} kept as an alias"
+    return MergeOutcome(True, "merged", detail, files, backups, touched)

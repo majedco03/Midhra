@@ -72,7 +72,19 @@ ATTEMPTS = 3
 
 
 def judge_pair(llm: LLM, pair: Pair) -> Judgment:
-    """Ask up to ``ATTEMPTS`` times; an unusable answer becomes an error judgment."""
+    """Ask up to ``ATTEMPTS`` times; an unusable answer becomes an error judgment.
+
+    A judge with its own ``judge(pair)`` method (a decisions model, see
+    :mod:`midhra.decisions`) is used as is.
+    """
+    custom = getattr(llm, "judge", None)
+    if callable(custom):
+        result = custom(pair)
+        for _ in range(ATTEMPTS - 1):
+            if result.error is None:
+                break
+            result = custom(pair)
+        return result
     result = _judge_once(llm, pair)
     for _ in range(ATTEMPTS - 1):
         if result.error is None:
@@ -107,13 +119,27 @@ def judge_pairs(
     llm: LLM,
     pairs: Sequence[Pair],
     *,
-    workers: int = 8,
+    workers: int = 32,
     on_result: Callable[[Judgment], None] | None = None,
 ) -> list[Judgment]:
     """Judge pairs in parallel. Order of the result matches ``pairs``."""
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        results = list(pool.map(lambda p: judge_pair(llm, p), pairs))
-    if on_result:
-        for j in results:
-            on_result(j)
+    many = getattr(llm, "judge_many", None)
+    if not callable(many):
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            results = list(pool.map(lambda p: judge_pair(llm, p), pairs))
+        if on_result:
+            for j in results:
+                on_result(j)
+        return results
+    # A local model scores whole batches at once; retry only what failed.
+    # Work in slices so progress (and saved verdicts) keep flowing.
+    results = []
+    step = max(1, getattr(llm, "batch_size", 16)) * 8
+    for i in range(0, len(pairs), step):
+        part = many(list(pairs[i : i + step]))
+        part = [judge_pair(llm, j.pair) if j.error else j for j in part]
+        if on_result:
+            for j in part:
+                on_result(j)
+        results.extend(part)
     return results

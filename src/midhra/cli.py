@@ -66,7 +66,7 @@ def _root(args: argparse.Namespace) -> Path:
 def _config(args: argparse.Namespace) -> Config:
     cfg = Config.load(_root(args))
     for name in ("model", "base_url", "embed_model", "threshold", "workers", "test_command",
-                 "reasoning"):
+                 "reasoning", "judge_model", "judge_reasoning"):
         value = getattr(args, name, None)
         if value is not None:
             setattr(cfg, name, value)
@@ -78,15 +78,18 @@ def _store(root: Path) -> FunctionStore:
 
 
 @contextlib.contextmanager
-def _tracked(root: Path, llm):
+def _tracked(root: Path, *llms):
     """The store, with this command's LLM usage added to its totals on the way out."""
     with _store(root) as store:
         try:
             yield store
         finally:
-            usage = getattr(llm, "usage", None)
-            if usage:
-                store.add_usage(usage)
+            for llm in {id(m): m for m in llms}.values():
+                usage = getattr(llm, "usage", None)
+                if usage:
+                    store.add_usage(usage)
+                for note in getattr(llm, "notes", ()):
+                    console.print(f"[yellow]![/] {escape(note)}")
 
 
 def _index(root: Path, cfg: Config):
@@ -95,14 +98,55 @@ def _index(root: Path, cfg: Config):
     return VectorIndex(root / STATE_DIR / "chroma", model_name=cfg.embed_model)
 
 
-def _llm(cfg: Config):
+def _judge(cfg: Config, describer):
+    """The pair judge: a decisions model when ``judge_model`` names one, else a chat model.
+
+    Several decisions models, comma separated, share the pairs between them.
+    """
+    from midhra.decisions import (
+        LOCAL_PREFIX,
+        DecisionsJudge,
+        JudgeLanes,
+        LocalDecisionsJudge,
+        is_decisions_model,
+    )
+    from midhra.llm import LLMSettings
+
+    models = [m.strip() for m in (cfg.judge_model or "").split(",") if m.strip()]
+    if len(models) == 1 and models[0].startswith(LOCAL_PREFIX):
+        return LocalDecisionsJudge(models[0][len(LOCAL_PREFIX):], chat=describer)
+    if not models or not all(is_decisions_model(m) for m in models):
+        if len(models) > 1:
+            raise CliError("Only decisions models can share the judging; "
+                           "give one chat model as the judge.")
+        return _llm(cfg, "judge")
+    lanes = []
+    for model in models:
+        settings = LLMSettings.from_env(model=model,
+                                        base_url=cfg.judge_base_url or cfg.base_url,
+                                        max_concurrency=cfg.workers)
+        if not settings.api_key and not cfg.judge_base_url:
+            raise CliError("No API key found. Add one with [bold]midhra key[/].")
+        # The describing model writes fused code for the pairs it calls fusable.
+        lanes.append(DecisionsJudge(settings, chat=describer))
+    return lanes[0] if len(lanes) == 1 else JudgeLanes(lanes)
+
+
+def _llm(cfg: Config, role: str = "describe"):
+    """The describing model, or with role="judge" the model that gives pair verdicts."""
     from midhra.llm import LLMError, LLMSettings, OpenAICompatibleLLM
 
     if not cfg.model:
         raise CliError("No model is set. Run [bold]midhra init[/] first, or pass --model.")
+    model, reasoning = cfg.model, cfg.reasoning
+    if role == "judge" and cfg.judge_model:
+        model = cfg.judge_model
+        reasoning = cfg.judge_reasoning or cfg.reasoning
+    elif role == "judge" and cfg.judge_reasoning:
+        reasoning = cfg.judge_reasoning
     settings = LLMSettings.from_env(
-        model=cfg.model, base_url=cfg.base_url, requests_per_minute=cfg.requests_per_minute,
-        reasoning=cfg.reasoning,
+        model=model, base_url=cfg.base_url, requests_per_minute=cfg.requests_per_minute,
+        reasoning=reasoning, max_concurrency=cfg.workers,
     )
     if "localhost" not in (settings.base_url or "") and not settings.api_key:
         raise CliError(
@@ -112,6 +156,40 @@ def _llm(cfg: Config):
         return OpenAICompatibleLLM(settings)
     except LLMError as exc:
         raise CliError(str(exc)) from None
+
+
+def _test_map(root: Path, cfg: Config, store: FunctionStore, rebuild: bool = False):
+    """The saved test map, built first (one full run under coverage) if missing."""
+    from midhra.testscope import MAP_FILE, TestMap, TestScopeError, build_test_map
+
+    path = root / STATE_DIR / MAP_FILE
+    test_map = None if rebuild else TestMap.load(path)
+    if test_map is not None:
+        return test_map
+    if not cfg.test_command:
+        raise CliError("No test command is set. Run [bold]midhra init[/] or pass --test-cmd.")
+    with console.status("Running the test suite once under coverage to map tests to "
+                        "functions (only needed once)"):
+        try:
+            test_map = build_test_map(root, store, cfg.test_command, root / STATE_DIR,
+                                      map_command=cfg.test_map_command)
+        except TestScopeError as exc:
+            raise CliError(str(exc)) from None
+    test_map.save(path)
+    console.print(f"[green]✓[/] Test map: {test_map.all_tests} tests across "
+                  f"{len(test_map.tests)} functions")
+    return test_map
+
+
+def cmd_testmap(args: argparse.Namespace) -> int:
+    root, cfg = _root(args), _config(args)
+    with _store(root) as store:
+        _scanner(root, cfg).scan(store)
+        _test_map(root, cfg, store, rebuild=True)
+    if not cfg.scoped_test_command:
+        console.print("Set [bold]scoped_test_command[/] in .midhra/config.toml (the test command "
+                      "with {tests} where the labels go) to use it.")
+    return 0
 
 
 def _scanner(root: Path, cfg: Config) -> Scanner:
@@ -368,7 +446,8 @@ def cmd_find(args: argparse.Namespace) -> int:
 
     root, cfg = _root(args), _config(args)
     llm = _llm(cfg)
-    with _tracked(root, llm) as store:
+    judge = _judge(cfg, llm)
+    with _tracked(root, llm, judge) as store:
         index = _index(root, cfg)
         _prepare(root, cfg, store, index, llm)
         with _progress() as progress:
@@ -378,7 +457,7 @@ def cmd_find(args: argparse.Namespace) -> int:
                 progress.update(task, completed=done, total=done + left)
 
             findings = find_duplicates(
-                store, index, llm, threshold=cfg.threshold, batch_size=args.batch_size,
+                store, index, judge, threshold=cfg.threshold, batch_size=args.batch_size,
                 max_pairs=args.max_pairs, workers=cfg.workers, on_batch=on_batch,
                 on_judged=lambda _j: progress.advance(task),
             )
@@ -477,6 +556,7 @@ def cmd_fix(args: argparse.Namespace) -> int:
             "changes are one clean diff to review (or pass --allow-dirty)."
         )
     llm = _llm(cfg)
+    judge = _judge(cfg, llm)
     interactive = not args.yes and sys.stdin.isatty()
     if not interactive and not args.yes:
         raise CliError("fix asks before each merge. Pass --yes to merge without asking.")
@@ -522,19 +602,34 @@ def cmd_fix(args: argparse.Namespace) -> int:
                 f"\n[bold]Round {number}[/]: {len(findings.accepted)} pair(s) to merge"
             )
 
-    with _tracked(root, llm) as store:
+    with _tracked(root, llm, judge) as store:
         index = _index(root, cfg)
         _prepare(root, cfg, store, index, llm)
+        test_command = None if args.no_tests else cfg.test_command
+        test_map = None
+        if test_command and cfg.scoped_test_command and not args.full_tests:
+            test_map = _test_map(root, cfg, store)
         report = fix(
             root, store, index, llm, _scanner(root, cfg),
             threshold=cfg.threshold,
-            test_command=None if args.no_tests else cfg.test_command,
+            test_command=test_command,
             test_batch=args.test_batch,
             max_rounds=args.max_rounds, batch_size=args.batch_size, max_pairs=args.max_pairs,
             workers=cfg.workers,
-            confirm=confirm, on_event=on_event, on_round=on_round,
+            confirm=confirm, on_event=on_event, on_round=on_round, judge_llm=judge,
+            test_map=test_map, scoped_test_command=cfg.scoped_test_command if test_map else None,
         )
 
+    if report.test_runs:
+        line = f"{report.test_runs} test run(s)"
+        if report.scoped_runs:
+            line += f", {report.scoped_runs} of them scoped to the changed functions"
+        console.print(f"[dim]{line}.[/]")
+    if report.final_check is True:
+        console.print("[green]✓[/] The full test suite passed on the final result.")
+    elif report.final_check is False:
+        console.print("[yellow]![/] The full suite failed at the end, so every merge was "
+                      "undone and replayed with the full suite.")
     if report.stopped:
         console.print("Stopped. Run [bold]midhra fix[/] again to pick up where you left off.")
     if report.merged:
@@ -786,7 +881,13 @@ def build_parser() -> argparse.ArgumentParser:
         g.add_argument("--model", help="model id")
         g.add_argument("--base-url", help="OpenAI-compatible API URL")
         g.add_argument("--embed-model", help="local Hugging Face embedding model")
-        g.add_argument("--workers", type=int, help="parallel LLM calls (default 8)")
+        g.add_argument("--workers", type=int,
+                       help="parallel LLM calls (default 32; lowered automatically on rate limits)")
+        g.add_argument("--judge-model",
+                       help="fast decision model for pair verdicts (default: --model); "
+                            "several decisions models, comma separated, share the pairs")
+        g.add_argument("--judge-reasoning", choices=["off", "low", "medium", "high"],
+                       help="thinking effort for the judge model (default: --reasoning)")
         g.add_argument("--reasoning", choices=["off", "low", "medium", "high"],
                        help="thinking effort for reasoning models; off is much faster")
 
@@ -823,6 +924,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max-rounds", type=int, default=10, help="stop after N rounds (default 10)")
     s.add_argument("--test-batch", type=int, default=1, metavar="N",
                    help="run the tests once per N merges and bisect failures (default 1: after each)")
+    s.add_argument("--full-tests", action="store_true",
+                   help="run the whole suite for every batch, even if scoped tests are set up")
     model_opts(s)
 
     s = cmd("run", "do everything at once: set up if needed, scan, find and fix", cmd_run)
@@ -835,7 +938,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max-rounds", type=int, default=10, help="stop after N rounds (default 10)")
     s.add_argument("--test-batch", type=int, default=1, metavar="N",
                    help="run the tests once per N merges and bisect failures (default 1: after each)")
+    s.add_argument("--full-tests", action="store_true",
+                   help="run the whole suite for every batch, even if scoped tests are set up")
     model_opts(s)
+
+    s = cmd("testmap", "run the tests once under coverage to learn which tests cover what",
+            cmd_testmap)
+    s.add_argument("--test-cmd", dest="test_command", help="override the test command")
 
     s = cmd("report", "before/after numbers: duplication, size, complexity, cost", cmd_report)
     s.add_argument("--base", default="HEAD",

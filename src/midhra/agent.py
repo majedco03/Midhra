@@ -13,12 +13,24 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from midhra.describe import DescribeResult, describe_functions
-from midhra.fuse import MergePlan, MergeRefused, merge, pair_blocker, plan_merge, restore, run_tests
+from midhra.fuse import (
+    MergePlan,
+    MergeRefused,
+    is_shared_body,
+    merge,
+    pair_blocker,
+    plan_join,
+    plan_merge,
+    restore,
+    run_tests,
+    shared_helper_of,
+)
 from midhra.index import Pair, VectorIndex
 from midhra.judge import DIFFERENT, Judgment, judge_pairs
 from midhra.llm import LLM
 from midhra.scanner import Scanner, ScanResult
 from midhra.store import FunctionStore
+from midhra.testscope import TestMap, scoped_command
 
 PROPOSED = "proposed"
 
@@ -36,7 +48,7 @@ def prepare(
     llm: LLM,
     scanner: Scanner,
     *,
-    workers: int = 8,
+    workers: int = 32,
     on_describe: Callable[[int, int], None] | None = None,
 ) -> Prepared:
     """Bring the store and the index up to date with the code."""
@@ -67,7 +79,7 @@ def find_duplicates(
     threshold: float = 0.85,
     batch_size: int = 50,
     max_pairs: int | None = None,
-    workers: int = 8,
+    workers: int = 32,
     on_judged: Callable[[Judgment], None] | None = None,
     on_batch: Callable[[int, int], None] | None = None,
 ) -> Findings:
@@ -153,10 +165,55 @@ class FixReport:
     rounds: int = 0
     events: list[MergeEvent] = field(default_factory=list)
     stopped: bool = False
+    test_runs: int = 0
+    scoped_runs: int = 0
+    """Test runs that ran only the tests covering the changed functions."""
+    final_check: bool | None = None
+    """Whether the full suite passed at the end of a scoped run (None: not run)."""
 
     @property
     def merged(self) -> int:
         return sum(1 for e in self.events if e.outcome == "merged")
+
+
+@dataclass
+class Tester:
+    """Runs the tests for a batch: the scoped subset when a test map is given."""
+
+    root: str | Path
+    command: str | None
+    store: FunctionStore | None = None
+    test_map: TestMap | None = None
+    template: str | None = None
+    runs: int = 0
+    scoped_runs: int = 0
+
+    @property
+    def scoped(self) -> bool:
+        return bool(self.command and self.test_map and self.template)
+
+    def run(self, touched: set[str], files: set[str]) -> tuple[bool, str]:
+        if not self.command:
+            return True, ""
+        command = self.command
+        if self.scoped:
+            assert self.test_map is not None and self.template is not None
+            scoped = scoped_command(self.test_map, self.template, touched, self.root)
+            if scoped is None and self.store is not None:
+                # No test runs the edited functions: take any test that runs code
+                # in the edited files, so at least they are imported and exercised.
+                wider = set(touched) | {f.id for p in files for f in self.store.find(path=p)}
+                scoped = scoped_command(self.test_map, self.template, wider, self.root)
+            if scoped:
+                command = scoped
+                self.scoped_runs += 1
+            # None (nothing covers the files) or "" (too many tests): full suite.
+        self.runs += 1
+        return run_tests(self.root, command)
+
+    def run_full(self) -> tuple[bool, str]:
+        self.runs += 1
+        return run_tests(self.root, self.command) if self.command else (True, "")
 
 
 def fix(
@@ -172,10 +229,13 @@ def fix(
     max_rounds: int = 10,
     batch_size: int = 50,
     max_pairs: int | None = None,
-    workers: int = 8,
+    workers: int = 32,
     confirm: Callable[[Judgment, MergePlan], str] | None = None,
     on_event: Callable[[MergeEvent], None] | None = None,
     on_round: Callable[[int, Findings], None] | None = None,
+    judge_llm: LLM | None = None,
+    test_map: TestMap | None = None,
+    scoped_test_command: str | None = None,
 ) -> FixReport:
     """Judge every pair above the threshold, merge the accepted ones, and repeat
     on the changed code until a round merges nothing.
@@ -187,10 +247,21 @@ def fix(
     a batch fails, it is rolled back and split in half until each failing
     merge is found on its own, so every merge that stays has passed the tests
     together with the ones before it. 1 tests after every merge.
+
+    ``llm`` describes functions; ``judge_llm`` (default: the same) gives the
+    pair verdicts, so a fast decision model can judge.
+
+    With ``test_map`` and ``scoped_test_command`` (the test command with
+    ``{tests}`` for the labels) each batch runs only the tests that cover the
+    functions it edited, and the full ``test_command`` runs once at the end. If
+    that final run fails, every merge is undone and replayed with the full
+    suite, so the end result is always verified by the whole suite.
     """
     report = FixReport()
     ask = confirm
     test_batch = max(1, test_batch)
+    tester = Tester(root, test_command, store, test_map, scoped_test_command)
+    kept: dict[str, bytes] = {}  # original contents of every file a kept merge changed
 
     def emit(event: MergeEvent) -> None:
         report.events.append(event)
@@ -201,7 +272,7 @@ def fix(
         report.rounds = number
         prepare(store, index, llm, scanner, workers=workers)
         findings = find_duplicates(
-            store, index, llm, threshold=threshold, batch_size=batch_size,
+            store, index, judge_llm or llm, threshold=threshold, batch_size=batch_size,
             max_pairs=max_pairs, workers=workers,
         )
         if on_round:
@@ -211,32 +282,52 @@ def fix(
         for j in findings.accepted:
             if ask is not None:
                 fresh = _fresh(store, j)
-                if fresh is None:
+                target = _join_target(store, j) if fresh is None else None
+                if fresh is None and target is None:
                     continue  # paired again next round if still similar
                 try:
-                    plan = plan_merge(root, store, fresh[0], fresh[1], j.fused_code)
+                    plan = plan_join(root, store, *target) if target else \
+                        plan_merge(root, store, fresh[0], fresh[1], j.fused_code)
                 except MergeRefused as exc:
-                    store.record_judgment(fresh[0], fresh[1], j.verdict, "refused", str(exc))
+                    store.record_judgment(j.keep, j.remove, j.verdict, "refused", str(exc))
                     emit(MergeEvent(j, "refused", str(exc)))
                     continue
                 answer = ask(j, plan)
                 if answer == QUIT:
-                    _merge_batch(root, store, scanner, pending, test_command, emit)
+                    _merge_batch(root, store, scanner, pending, tester, emit, kept)
                     report.stopped = True
-                    return report
+                    return _finish(root, store, scanner, report, tester, kept, emit, test_batch)
                 if answer == NO:
-                    store.record_judgment(fresh[0], fresh[1], j.verdict, "declined", "declined by user")
+                    store.record_judgment(j.keep, j.remove, j.verdict, "declined", "declined by user")
                     emit(MergeEvent(j, "declined"))
                     continue
                 if answer == ALL:
                     ask = None
             pending.append(j)
             if len(pending) >= test_batch:
-                _merge_batch(root, store, scanner, pending, test_command, emit)
+                _merge_batch(root, store, scanner, pending, tester, emit, kept)
                 pending = []
-        _merge_batch(root, store, scanner, pending, test_command, emit)
+        _merge_batch(root, store, scanner, pending, tester, emit, kept)
         if report.merged == before:
             break
+    return _finish(root, store, scanner, report, tester, kept, emit, test_batch)
+
+
+def _finish(root, store, scanner, report, tester, kept, emit, test_batch) -> FixReport:
+    """The full suite once, after a scoped run; replay with it if it fails."""
+    if tester.scoped and report.merged:
+        ok, output = tester.run_full()
+        report.final_check = ok
+        if not ok:
+            merged = [e.judgment for e in report.events if e.outcome == "merged"]
+            report.events = [e for e in report.events if e.outcome != "merged"]
+            restore(root, kept)
+            scanner.scan(store)
+            full = Tester(root, tester.command)
+            for i in range(0, len(merged), test_batch):
+                _merge_batch(root, store, scanner, merged[i : i + test_batch], full, emit, {})
+            tester.runs += full.runs
+    report.test_runs, report.scoped_runs = tester.runs, tester.scoped_runs
     return report
 
 
@@ -253,7 +344,25 @@ def _fresh(store: FunctionStore, j: Judgment):
     return keep, remove
 
 
-def _merge_batch(root, store, scanner, batch, test_command, emit) -> None:
+def _join_target(store: FunctionStore, j: Judgment):
+    """(helper, method) when one side of an identical pair became a wrapper around a
+    shared helper earlier in the run and the other side is unchanged."""
+    if j.verdict != "identical" or not is_shared_body(j.keep, j.remove):
+        return None
+    keep, remove = store.get(j.keep.id), store.get(j.remove.id)
+    if keep is None or remove is None:
+        return None
+    if remove.content_hash == j.remove.content_hash and keep.content_hash != j.keep.content_hash:
+        wrapper, member = keep, remove
+    elif keep.content_hash == j.keep.content_hash and remove.content_hash != j.remove.content_hash:
+        wrapper, member = remove, keep
+    else:
+        return None
+    helper = shared_helper_of(store, wrapper)
+    return (helper, member) if helper is not None else None
+
+
+def _merge_batch(root, store, scanner, batch, tester, emit, kept) -> None:
     """Apply ``batch`` untested, run the tests once, and bisect on failure."""
     if not batch:
         return
@@ -261,10 +370,18 @@ def _merge_batch(root, store, scanner, batch, test_command, emit) -> None:
     applied: list[tuple[Judgment, object, object, object]] = []
     for j in batch:
         fresh = _fresh(store, j)
+        join = False
         if fresh is None:
-            continue  # paired again next round if still similar
-        keep, remove = fresh
-        outcome = merge(root, store, keep, remove, j.fused_code, test_command=None)
+            target = _join_target(store, j)
+            if target is None:
+                continue  # paired again next round if still similar
+            # One side already shares a helper with a third method: join it.
+            helper, member = target
+            outcome = merge(root, store, helper, member, test_command=None, join=True)
+            keep, remove, join = j.keep, j.remove, True
+        else:
+            keep, remove = fresh
+            outcome = merge(root, store, keep, remove, j.fused_code, test_command=None)
         if not outcome.merged:
             store.record_judgment(keep, remove, j.verdict, outcome.outcome, outcome.detail)
             emit(MergeEvent(j, outcome.outcome, outcome.detail, outcome.files))
@@ -275,8 +392,12 @@ def _merge_batch(root, store, scanner, batch, test_command, emit) -> None:
         scanner.scan(store)
     if not applied:
         return
-    ok, output = (True, "") if not test_command else run_tests(root, test_command)
+    touched = {fid for *_, o in applied for fid in o.touched}
+    files = {path for *_, o in applied for path in o.files}
+    ok, output = tester.run(touched, files)
     if ok:
+        for path, data in snapshot.items():
+            kept.setdefault(path, data)
         for j, keep, remove, outcome in applied:
             store.record_judgment(keep, remove, j.verdict, "merged", outcome.detail)
             emit(MergeEvent(j, "merged", outcome.detail, outcome.files))
@@ -290,5 +411,5 @@ def _merge_batch(root, store, scanner, batch, test_command, emit) -> None:
         return
     half = len(applied) // 2
     items = [a[0] for a in applied]
-    _merge_batch(root, store, scanner, items[:half], test_command, emit)
-    _merge_batch(root, store, scanner, items[half:], test_command, emit)
+    _merge_batch(root, store, scanner, items[:half], tester, emit, kept)
+    _merge_batch(root, store, scanner, items[half:], tester, emit, kept)

@@ -39,7 +39,7 @@ def describe_functions(
     store: FunctionStore,
     llm: LLM,
     *,
-    workers: int = 8,
+    workers: int = 32,
     limit: int | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> DescribeResult:

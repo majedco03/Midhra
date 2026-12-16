@@ -46,6 +46,8 @@ def test_same_file_python(tmp_path):
         def slug(s):
             return "-".join(s.lower().split())
 
+        make_slug = slug
+
 
         def title(s):
             return slug(s) + slug(s.upper())
@@ -148,6 +150,8 @@ def test_fused_method_is_reindented(tmp_path):
         class Cart:
             def total(self, rate=0.0):
                 return sum(i.price for i in self.items) * (1 + rate)
+
+            total_with_tax = total
 
             def report(self):
                 return self.total(0.1)
@@ -509,3 +513,128 @@ def test_shared_body_refuses_bodies_too_short_to_save_lines(tmp_path):
         """})
     with pytest.raises(MergeRefused, match="too short"):
         plan_merge(tmp_path, store, fn(store, "A.path"), fn(store, "B.path"))
+
+
+def test_same_class_name_in_two_modules_shares_one_body(tmp_path):
+    body = """
+        class Operations:
+            def convert(self, value):
+                if value is None:
+                    return None
+                text = str(value).strip()
+                parts = text.split("-")
+                return "".join(parts)
+        """
+    files = {
+        "backends/__init__.py": "",
+        "backends/sqlite.py": body,
+        "backends/postgres.py": body,
+        "check.py": """
+            from backends.postgres import Operations as P
+            from backends.sqlite import Operations as S
+            assert P().convert(" a-b ") == S().convert("a-b") == "ab"
+            """,
+    }
+    store = project(tmp_path, files)
+    keep = next(f for f in store if f.path == "backends/sqlite.py" and f.name == "convert")
+    remove = next(f for f in store if f.path == "backends/postgres.py" and f.name == "convert")
+    out = merge(tmp_path, store, keep, remove, test_command=f"{sys.executable} check.py")
+    assert out.merged, out.detail
+    assert "both methods now call" in out.detail
+
+
+def test_a_group_of_identical_methods_shares_one_helper(tmp_path):
+    from fakes import FakeLLM, fake_embedder
+    from midhra.agent import fix
+    from midhra.index import VectorIndex
+
+    method = """
+        class {name}:
+            def render(self, rows):
+                out = []
+                for row in rows:
+                    if row is not None:
+                        out.append(str(row).strip())
+                return ", ".join(out)
+        """
+    files = {"pkg/__init__.py": ""}
+    for name in ("Alpha", "Beta", "Gamma"):
+        files[f"pkg/{name.lower()}.py"] = method.format(name=name)
+    files["check.py"] = """
+        from pkg.alpha import Alpha
+        from pkg.beta import Beta
+        from pkg.gamma import Gamma
+        for cls in (Alpha, Beta, Gamma):
+            assert cls().render([" a", None, 2]) == "a, 2"
+        """
+    store = project(tmp_path, files)
+    same = {"verdict": "identical", "keep": "A", "reason": "same"}
+    llm = FakeLLM({frozenset({"render"}): same})
+    index = VectorIndex(tmp_path / "chroma", embedder=fake_embedder)
+    scanner = Scanner(tmp_path, use_gitignore=False)
+    report = fix(tmp_path, store, index, llm, scanner, threshold=0.75,
+                 test_command=f"{sys.executable} check.py", test_batch=5)
+    assert report.merged >= 2, [(e.outcome, e.detail) for e in report.events]
+    helpers = [f for f in store if f.name.startswith("_shared_render")]
+    assert len(helpers) == 1
+    for name in ("alpha", "beta", "gamma"):
+        assert f"{helpers[0].name}(self, rows)" in read(tmp_path, f"pkg/{name}.py")
+
+
+def test_a_removed_method_stays_reachable_by_name(tmp_path):
+    files = {
+        "cmds.py": """
+            class Commands:
+                def completions_code(self):
+                    words = ["add", "drop"]
+                    words.sort()
+                    return words
+
+                def completions_ask(self):
+                    words = ["add", "drop"]
+                    words.sort()
+                    return words
+
+                def complete(self, cmd):
+                    return getattr(self, f"completions_{cmd}")()
+            """,
+        "check.py": """
+            from cmds import Commands
+            assert Commands().complete("ask") == ["add", "drop"]
+            assert Commands().complete("code") == ["add", "drop"]
+            """,
+    }
+    store = project(tmp_path, files)
+    out = merge(tmp_path, store, fn(store, "Commands.completions_code"),
+                fn(store, "Commands.completions_ask"),
+                test_command=f"{sys.executable} check.py")
+    assert out.merged, out.detail
+    assert "alias" in out.detail
+    code = read(tmp_path, "cmds.py")
+    assert code.count("def completions_") == 1
+    assert "        return words\n\n    completions_ask = completions_code\n\n    def complete" in code
+
+
+def test_coincidental_flags_are_not_merged():
+    from midhra.fuse import _coincidental
+    from midhra.models import FunctionRecord
+
+    def meth(name, sig, body):
+        code = f"{sig}\n    {body}\n"
+        return FunctionRecord(id=name, name=name, qualified_name=f"Features.{name}",
+                              kind="method", language="python", path="f.py", start_line=1,
+                              end_line=3, start_byte=0, end_byte=len(code), signature=sig,
+                              code="    @cached_property\n" + code, parent="Features",
+                              content_hash=name, body_hash="b")
+
+    flag_a = meth("supports_transactions", "def supports_transactions(self):",
+                  "return self.connection.features.x")
+    flag_b = meth("can_introspect_foreign_keys", "def can_introspect_foreign_keys(self):",
+                  "return self.connection.features.x")
+    assert _coincidental(flag_a, flag_b)
+    # Same name, private helpers, real parameters or longer bodies may still merge.
+    assert not _coincidental(flag_a, meth("supports_transactions",
+                                          "def supports_transactions(self):", "return 1"))
+    assert not _coincidental(flag_a, meth("_flag", "def _flag(self):", "return 1"))
+    assert not _coincidental(meth("add", "def add(self, a, b):", "return a + b"),
+                             meth("plus", "def plus(self, a, b):", "return a + b"))
