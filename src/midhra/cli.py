@@ -98,6 +98,21 @@ def _index(root: Path, cfg: Config):
     return VectorIndex(root / STATE_DIR / "chroma", model_name=cfg.embed_model)
 
 
+def _judge(cfg: Config, describer):
+    """The pair judge: a decisions model when ``judge_model`` names one, else a chat model."""
+    from midhra.decisions import DecisionsJudge, is_decisions_model
+    from midhra.llm import LLMSettings
+
+    if not is_decisions_model(cfg.judge_model):
+        return _llm(cfg, "judge")
+    settings = LLMSettings.from_env(model=cfg.judge_model, base_url=cfg.base_url,
+                                    max_concurrency=cfg.workers)
+    if not settings.api_key:
+        raise CliError("No API key found. Add one with [bold]midhra key[/].")
+    # The describing model writes fused code for the pairs it calls fusable.
+    return DecisionsJudge(settings, chat=describer)
+
+
 def _llm(cfg: Config, role: str = "describe"):
     """The describing model, or with role="judge" the model that gives pair verdicts."""
     from midhra.llm import LLMError, LLMSettings, OpenAICompatibleLLM
@@ -411,7 +426,8 @@ def cmd_find(args: argparse.Namespace) -> int:
     from midhra.judge import DIFFERENT
 
     root, cfg = _root(args), _config(args)
-    llm, judge = _llm(cfg), _llm(cfg, "judge")
+    llm = _llm(cfg)
+    judge = _judge(cfg, llm)
     with _tracked(root, llm, judge) as store:
         index = _index(root, cfg)
         _prepare(root, cfg, store, index, llm)
@@ -520,7 +536,8 @@ def cmd_fix(args: argparse.Namespace) -> int:
             "This repo has uncommitted changes. Commit or stash them first, so Midhra's "
             "changes are one clean diff to review (or pass --allow-dirty)."
         )
-    llm, judge = _llm(cfg), _llm(cfg, "judge")
+    llm = _llm(cfg)
+    judge = _judge(cfg, llm)
     interactive = not args.yes and sys.stdin.isatty()
     if not interactive and not args.yes:
         raise CliError("fix asks before each merge. Pass --yes to merge without asking.")
