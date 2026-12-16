@@ -613,3 +613,28 @@ def test_a_removed_method_stays_reachable_by_name(tmp_path):
     code = read(tmp_path, "cmds.py")
     assert code.count("def completions_") == 1
     assert "        return words\n\n    completions_ask = completions_code\n\n    def complete" in code
+
+
+def test_coincidental_flags_are_not_merged():
+    from midhra.fuse import _coincidental
+    from midhra.models import FunctionRecord
+
+    def meth(name, sig, body):
+        code = f"{sig}\n    {body}\n"
+        return FunctionRecord(id=name, name=name, qualified_name=f"Features.{name}",
+                              kind="method", language="python", path="f.py", start_line=1,
+                              end_line=3, start_byte=0, end_byte=len(code), signature=sig,
+                              code="    @cached_property\n" + code, parent="Features",
+                              content_hash=name, body_hash="b")
+
+    flag_a = meth("supports_transactions", "def supports_transactions(self):",
+                  "return self.connection.features.x")
+    flag_b = meth("can_introspect_foreign_keys", "def can_introspect_foreign_keys(self):",
+                  "return self.connection.features.x")
+    assert _coincidental(flag_a, flag_b)
+    # Same name, private helpers, real parameters or longer bodies may still merge.
+    assert not _coincidental(flag_a, meth("supports_transactions",
+                                          "def supports_transactions(self):", "return 1"))
+    assert not _coincidental(flag_a, meth("_flag", "def _flag(self):", "return 1"))
+    assert not _coincidental(meth("add", "def add(self, a, b):", "return a + b"),
+                             meth("plus", "def plus(self, a, b):", "return a + b"))
