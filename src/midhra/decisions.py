@@ -72,6 +72,9 @@ KEEP_QUESTION: dict[str, Any] = {
 }
 
 
+QUESTIONS: dict[str, Any] = {"verdict": VERDICT_QUESTION, "keep": KEEP_QUESTION}
+
+
 def _describe(fn: FunctionRecord) -> dict[str, str]:
     code = fn.code if len(fn.code) <= MAX_CODE_CHARS else fn.code[:MAX_CODE_CHARS] + "\n..."
     return {
@@ -129,10 +132,14 @@ class DecisionsJudge:
 
     def judge(self, pair: Pair) -> Judgment:
         try:
-            answers = self.decide(
-                {"function_A": _describe(pair.a), "function_B": _describe(pair.b)},
-                {"verdict": VERDICT_QUESTION, "keep": KEEP_QUESTION},
-            )
+            answers = self.decide(pair_state(pair), QUESTIONS)
+        except Exception as exc:
+            return _failed(pair, exc)
+        return self.to_judgment(pair, answers)
+
+    def to_judgment(self, pair: Pair, answers: dict[str, Any]) -> Judgment:
+        """A Judgment from the model's answers to :data:`QUESTIONS`."""
+        try:
             verdict_answer = answers.get("verdict") or {}
             if verdict_answer.get("type") != "choice":
                 raise RuntimeError("the model did not answer the verdict question")
@@ -152,5 +159,77 @@ class DecisionsJudge:
                 return _judge_once(self.chat, pair)
             return Judgment(pair, verdict, keep, remove, reason)
         except Exception as exc:
-            return Judgment(pair, DIFFERENT, pair.a, pair.b, "", None,
-                            error=f"{type(exc).__name__}: {exc}")
+            return _failed(pair, exc)
+
+
+def _failed(pair: Pair, exc: Exception) -> Judgment:
+    return Judgment(pair, DIFFERENT, pair.a, pair.b, "", None,
+                    error=f"{type(exc).__name__}: {exc}")
+
+
+def pair_state(pair: Pair) -> dict[str, Any]:
+    return {"function_A": _describe(pair.a), "function_B": _describe(pair.b)}
+
+
+LOCAL_PREFIX = "local:"
+
+
+class LocalDecisionsJudge(DecisionsJudge):
+    """An open-weight decisions model run on this machine, such as ``LiquidAI/d1-3B``.
+
+    No API, no rate limit, no cost: pairs are scored in batches on the GPU
+    (CUDA or Apple's MPS) or the CPU. The model ships its own inference code,
+    so it is loaded with ``trust_remote_code``; only use models you trust.
+    Select it with ``judge_model = "local:<Hugging Face id>"``.
+    """
+
+    def __init__(self, model_id: str, chat: Any | None = None, *, batch_size: int = 16,
+                 device: str | None = None) -> None:
+        self.model_id = model_id
+        self.chat = chat
+        self.batch_size = max(1, batch_size)
+        self.device = device
+        self._model = None
+        self._lock = threading.Lock()
+        self.usage = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0}
+        self.notes = []
+
+    def _load(self):
+        if self._model is None:
+            import torch
+            from transformers import AutoModel
+
+            device = self.device or ("cuda" if torch.cuda.is_available() else
+                                     "mps" if torch.backends.mps.is_available() else "cpu")
+            dtype = torch.float32 if device == "cpu" else torch.bfloat16
+            model = AutoModel.from_pretrained(self.model_id, trust_remote_code=True, dtype=dtype)
+            self._model = model.to(device).eval()
+        return self._model
+
+    def _count(self, results: list[dict[str, Any]]) -> None:
+        for r in results:
+            u = r.get("usage") or {}
+            self.usage["calls"] += 1
+            self.usage["prompt_tokens"] += u.get("input_tokens", 0) or 0
+
+    def decide(self, state: Any, questions: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:  # one model, one device: calls go one at a time
+            result = self._load().system_one(state, questions)
+            self._count([result])
+        return result.get("answers") or {}
+
+    def judge_many(self, pairs: list[Pair]) -> list[Judgment]:
+        """Judge pairs in batches packed into one forward pass each."""
+        out: list[Judgment] = []
+        for i in range(0, len(pairs), self.batch_size):
+            chunk = pairs[i : i + self.batch_size]
+            try:
+                with self._lock:
+                    results = self._load().system_one_batch(
+                        [(pair_state(p), QUESTIONS) for p in chunk])
+                    self._count(results)
+                out.extend(self.to_judgment(p, r.get("answers") or {})
+                           for p, r in zip(chunk, results))
+            except Exception as exc:
+                out.extend(_failed(p, exc) for p in chunk)
+        return out

@@ -123,9 +123,23 @@ def judge_pairs(
     on_result: Callable[[Judgment], None] | None = None,
 ) -> list[Judgment]:
     """Judge pairs in parallel. Order of the result matches ``pairs``."""
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        results = list(pool.map(lambda p: judge_pair(llm, p), pairs))
-    if on_result:
-        for j in results:
-            on_result(j)
+    many = getattr(llm, "judge_many", None)
+    if not callable(many):
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            results = list(pool.map(lambda p: judge_pair(llm, p), pairs))
+        if on_result:
+            for j in results:
+                on_result(j)
+        return results
+    # A local model scores whole batches at once; retry only what failed.
+    # Work in slices so progress (and saved verdicts) keep flowing.
+    results = []
+    step = max(1, getattr(llm, "batch_size", 16)) * 8
+    for i in range(0, len(pairs), step):
+        part = many(list(pairs[i : i + step]))
+        part = [judge_pair(llm, j.pair) if j.error else j for j in part]
+        if on_result:
+            for j in part:
+                on_result(j)
+        results.extend(part)
     return results
