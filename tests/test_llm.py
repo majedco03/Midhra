@@ -113,3 +113,21 @@ def test_reasoning_setting_maps_to_the_provider():
     other.reasoning = "max"
     with pytest.raises(LLMError):
         request_extras(other)
+
+
+def test_adaptive_gate_halves_on_rate_limits_and_grows_back():
+    from midhra.llm import AdaptiveGate
+
+    gate = AdaptiveGate(16)
+    gate.shrink()
+    gate.shrink()
+    assert gate.limit == 4
+    for _ in range(4):
+        gate.grow()
+    assert gate.limit == 5
+    for _ in range(1000):
+        gate.grow()
+    assert gate.limit == 16
+    for _ in range(10):
+        gate.shrink()
+    assert gate.limit == 1

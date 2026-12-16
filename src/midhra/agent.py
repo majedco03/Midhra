@@ -36,7 +36,7 @@ def prepare(
     llm: LLM,
     scanner: Scanner,
     *,
-    workers: int = 8,
+    workers: int = 32,
     on_describe: Callable[[int, int], None] | None = None,
 ) -> Prepared:
     """Bring the store and the index up to date with the code."""
@@ -67,7 +67,7 @@ def find_duplicates(
     threshold: float = 0.85,
     batch_size: int = 50,
     max_pairs: int | None = None,
-    workers: int = 8,
+    workers: int = 32,
     on_judged: Callable[[Judgment], None] | None = None,
     on_batch: Callable[[int, int], None] | None = None,
 ) -> Findings:
@@ -172,10 +172,11 @@ def fix(
     max_rounds: int = 10,
     batch_size: int = 50,
     max_pairs: int | None = None,
-    workers: int = 8,
+    workers: int = 32,
     confirm: Callable[[Judgment, MergePlan], str] | None = None,
     on_event: Callable[[MergeEvent], None] | None = None,
     on_round: Callable[[int, Findings], None] | None = None,
+    judge_llm: LLM | None = None,
 ) -> FixReport:
     """Judge every pair above the threshold, merge the accepted ones, and repeat
     on the changed code until a round merges nothing.
@@ -187,6 +188,9 @@ def fix(
     a batch fails, it is rolled back and split in half until each failing
     merge is found on its own, so every merge that stays has passed the tests
     together with the ones before it. 1 tests after every merge.
+
+    ``llm`` describes functions; ``judge_llm`` (default: the same) gives the
+    pair verdicts, so a fast decision model can judge.
     """
     report = FixReport()
     ask = confirm
@@ -201,7 +205,7 @@ def fix(
         report.rounds = number
         prepare(store, index, llm, scanner, workers=workers)
         findings = find_duplicates(
-            store, index, llm, threshold=threshold, batch_size=batch_size,
+            store, index, judge_llm or llm, threshold=threshold, batch_size=batch_size,
             max_pairs=max_pairs, workers=workers,
         )
         if on_round:

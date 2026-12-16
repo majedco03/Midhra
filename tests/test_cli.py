@@ -26,7 +26,7 @@ def repo(tmp_path, monkeypatch):
     (root / "check.py").write_text("import b\nassert b.use() == 'a-b'\n")
     llm = FakeLLM({frozenset({"slug", "make_slug"}): {
         "verdict": "identical", "keep": "A", "reason": "same"}})
-    monkeypatch.setattr(cli, "_llm", lambda cfg: llm)
+    monkeypatch.setattr(cli, "_llm", lambda cfg, role="describe": llm)
     monkeypatch.setattr(
         cli, "_index", lambda root, cfg: VectorIndex(root / ".midhra" / "chroma",
                                                      embedder=fake_embedder))
@@ -189,3 +189,15 @@ def test_mask():
 
     assert mask("sk-or-v1-abcdef123456") == "sk-or-…3456"
     assert mask("short") == "•••••"
+
+
+def test_judge_model_is_separate_from_the_describe_model(tmp_path, monkeypatch):
+    from midhra import cli
+    from midhra.config import Config
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+    cfg = Config(model="slow/thinker", judge_model="fast/decider", judge_reasoning="off")
+    assert cli._llm(cfg).settings.model == "slow/thinker"
+    judge = cli._llm(cfg, "judge").settings
+    assert (judge.model, judge.reasoning, judge.max_concurrency) == ("fast/decider", "off", 32)
+    assert cli._llm(Config(model="one"), "judge").settings.model == "one"

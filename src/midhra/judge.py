@@ -107,7 +107,7 @@ def judge_pairs(
     llm: LLM,
     pairs: Sequence[Pair],
     *,
-    workers: int = 8,
+    workers: int = 32,
     on_result: Callable[[Judgment], None] | None = None,
 ) -> list[Judgment]:
     """Judge pairs in parallel. Order of the result matches ``pairs``."""

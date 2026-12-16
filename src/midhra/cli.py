@@ -66,7 +66,7 @@ def _root(args: argparse.Namespace) -> Path:
 def _config(args: argparse.Namespace) -> Config:
     cfg = Config.load(_root(args))
     for name in ("model", "base_url", "embed_model", "threshold", "workers", "test_command",
-                 "reasoning"):
+                 "reasoning", "judge_model", "judge_reasoning"):
         value = getattr(args, name, None)
         if value is not None:
             setattr(cfg, name, value)
@@ -78,15 +78,16 @@ def _store(root: Path) -> FunctionStore:
 
 
 @contextlib.contextmanager
-def _tracked(root: Path, llm):
+def _tracked(root: Path, *llms):
     """The store, with this command's LLM usage added to its totals on the way out."""
     with _store(root) as store:
         try:
             yield store
         finally:
-            usage = getattr(llm, "usage", None)
-            if usage:
-                store.add_usage(usage)
+            for llm in {id(m): m for m in llms}.values():
+                usage = getattr(llm, "usage", None)
+                if usage:
+                    store.add_usage(usage)
 
 
 def _index(root: Path, cfg: Config):
@@ -95,14 +96,21 @@ def _index(root: Path, cfg: Config):
     return VectorIndex(root / STATE_DIR / "chroma", model_name=cfg.embed_model)
 
 
-def _llm(cfg: Config):
+def _llm(cfg: Config, role: str = "describe"):
+    """The describing model, or with role="judge" the model that gives pair verdicts."""
     from midhra.llm import LLMError, LLMSettings, OpenAICompatibleLLM
 
     if not cfg.model:
         raise CliError("No model is set. Run [bold]midhra init[/] first, or pass --model.")
+    model, reasoning = cfg.model, cfg.reasoning
+    if role == "judge" and cfg.judge_model:
+        model = cfg.judge_model
+        reasoning = cfg.judge_reasoning or cfg.reasoning
+    elif role == "judge" and cfg.judge_reasoning:
+        reasoning = cfg.judge_reasoning
     settings = LLMSettings.from_env(
-        model=cfg.model, base_url=cfg.base_url, requests_per_minute=cfg.requests_per_minute,
-        reasoning=cfg.reasoning,
+        model=model, base_url=cfg.base_url, requests_per_minute=cfg.requests_per_minute,
+        reasoning=reasoning, max_concurrency=cfg.workers,
     )
     if "localhost" not in (settings.base_url or "") and not settings.api_key:
         raise CliError(
@@ -367,8 +375,8 @@ def cmd_find(args: argparse.Namespace) -> int:
     from midhra.judge import DIFFERENT
 
     root, cfg = _root(args), _config(args)
-    llm = _llm(cfg)
-    with _tracked(root, llm) as store:
+    llm, judge = _llm(cfg), _llm(cfg, "judge")
+    with _tracked(root, llm, judge) as store:
         index = _index(root, cfg)
         _prepare(root, cfg, store, index, llm)
         with _progress() as progress:
@@ -378,7 +386,7 @@ def cmd_find(args: argparse.Namespace) -> int:
                 progress.update(task, completed=done, total=done + left)
 
             findings = find_duplicates(
-                store, index, llm, threshold=cfg.threshold, batch_size=args.batch_size,
+                store, index, judge, threshold=cfg.threshold, batch_size=args.batch_size,
                 max_pairs=args.max_pairs, workers=cfg.workers, on_batch=on_batch,
                 on_judged=lambda _j: progress.advance(task),
             )
@@ -476,7 +484,7 @@ def cmd_fix(args: argparse.Namespace) -> int:
             "This repo has uncommitted changes. Commit or stash them first, so Midhra's "
             "changes are one clean diff to review (or pass --allow-dirty)."
         )
-    llm = _llm(cfg)
+    llm, judge = _llm(cfg), _llm(cfg, "judge")
     interactive = not args.yes and sys.stdin.isatty()
     if not interactive and not args.yes:
         raise CliError("fix asks before each merge. Pass --yes to merge without asking.")
@@ -522,7 +530,7 @@ def cmd_fix(args: argparse.Namespace) -> int:
                 f"\n[bold]Round {number}[/]: {len(findings.accepted)} pair(s) to merge"
             )
 
-    with _tracked(root, llm) as store:
+    with _tracked(root, llm, judge) as store:
         index = _index(root, cfg)
         _prepare(root, cfg, store, index, llm)
         report = fix(
@@ -532,7 +540,7 @@ def cmd_fix(args: argparse.Namespace) -> int:
             test_batch=args.test_batch,
             max_rounds=args.max_rounds, batch_size=args.batch_size, max_pairs=args.max_pairs,
             workers=cfg.workers,
-            confirm=confirm, on_event=on_event, on_round=on_round,
+            confirm=confirm, on_event=on_event, on_round=on_round, judge_llm=judge,
         )
 
     if report.stopped:
@@ -786,7 +794,12 @@ def build_parser() -> argparse.ArgumentParser:
         g.add_argument("--model", help="model id")
         g.add_argument("--base-url", help="OpenAI-compatible API URL")
         g.add_argument("--embed-model", help="local Hugging Face embedding model")
-        g.add_argument("--workers", type=int, help="parallel LLM calls (default 8)")
+        g.add_argument("--workers", type=int,
+                       help="parallel LLM calls (default 32; lowered automatically on rate limits)")
+        g.add_argument("--judge-model",
+                       help="fast decision model for pair verdicts (default: --model)")
+        g.add_argument("--judge-reasoning", choices=["off", "low", "medium", "high"],
+                       help="thinking effort for the judge model (default: --reasoning)")
         g.add_argument("--reasoning", choices=["off", "low", "medium", "high"],
                        help="thinking effort for reasoning models; off is much faster")
 
