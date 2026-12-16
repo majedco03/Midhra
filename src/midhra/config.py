@@ -43,9 +43,6 @@ class Config:
     embed_model: str | None = None
     test_command: str | None = None
     threshold: float = 0.85
-    prefilter: float = 0.5
-    """Pairs whose code is written less alike than this (0 to 1) are skipped
-    without a model call; 0 judges every pair."""
     workers: int = 32
     """Parallel model calls. Lowered automatically while the provider rate-limits."""
     requests_per_minute: float | None = None

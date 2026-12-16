@@ -28,7 +28,6 @@ from midhra.fuse import (
 from midhra.index import Pair, VectorIndex
 from midhra.judge import DIFFERENT, Judgment, judge_pairs
 from midhra.llm import LLM
-from midhra.prefilter import DEFAULT_CUTOFF, prefilter_reason
 from midhra.scanner import Scanner, ScanResult
 from midhra.store import FunctionStore
 from midhra.testscope import TestMap, scoped_command
@@ -66,8 +65,6 @@ class Findings:
     """One per pair judged, in pair order (new and reused)."""
     skipped: int = 0
     """Pairs not sent to the model because the rewrite tool could never merge them."""
-    filtered: int = 0
-    """Pairs not sent to the model because their code is written too differently."""
 
     @property
     def accepted(self) -> list[Judgment]:
@@ -83,7 +80,6 @@ def find_duplicates(
     batch_size: int = 50,
     max_pairs: int | None = None,
     workers: int = 32,
-    prefilter: float = DEFAULT_CUTOFF,
     on_judged: Callable[[Judgment], None] | None = None,
     on_batch: Callable[[int, int], None] | None = None,
 ) -> Findings:
@@ -91,8 +87,7 @@ def find_duplicates(
 
     Pairs are sent to the model ``batch_size`` at a time until none is left;
     ``max_pairs`` optionally caps how many new pairs one call may judge (a
-    budget guard). Pairs whose code shape similarity is below ``prefilter``
-    are skipped for free (see :mod:`midhra.prefilter`). Verdicts are recorded, so a pair is judged once until one
+    budget guard). Verdicts are recorded, so a pair is judged once until one
     of its functions changes, and accepted verdicts are reused.
     ``on_batch(judged_so_far, still_to_judge)`` reports progress.
     """
@@ -121,12 +116,6 @@ def find_duplicates(
                     store.record_judgment(pair.a, pair.b, "unjudged", "unmergeable", blocker)
                     blocked.add(key)
                     findings.skipped += 1
-                    continue
-                reason = prefilter_reason(pair.a, pair.b, prefilter)
-                if reason is not None:
-                    store.record_judgment(pair.a, pair.b, "unjudged", "filtered", reason)
-                    blocked.add(key)
-                    findings.filtered += 1
                     continue
                 fresh.append(pair)
         if max_pairs is not None:
@@ -247,7 +236,6 @@ def fix(
     judge_llm: LLM | None = None,
     test_map: TestMap | None = None,
     scoped_test_command: str | None = None,
-    prefilter: float = DEFAULT_CUTOFF,
 ) -> FixReport:
     """Judge every pair above the threshold, merge the accepted ones, and repeat
     on the changed code until a round merges nothing.
@@ -285,7 +273,7 @@ def fix(
         prepare(store, index, llm, scanner, workers=workers)
         findings = find_duplicates(
             store, index, judge_llm or llm, threshold=threshold, batch_size=batch_size,
-            max_pairs=max_pairs, workers=workers, prefilter=prefilter,
+            max_pairs=max_pairs, workers=workers,
         )
         if on_round:
             on_round(number, findings)
