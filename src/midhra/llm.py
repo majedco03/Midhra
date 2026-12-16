@@ -54,6 +54,8 @@ class LLMSettings:
     """Client-side rate limit, for free tiers (OpenRouter ``:free`` models allow ~20/min)."""
     reasoning: str | None = None
     """``off``, ``low``, ``medium`` or ``high``; None keeps the model's default."""
+    max_concurrency: int | None = None
+    """Calls in flight at once. Halved on each rate limit, then grown back."""
 
     @classmethod
     def from_env(cls, **overrides: Any) -> LLMSettings:
@@ -94,6 +96,54 @@ def request_extras(settings: LLMSettings) -> dict[str, Any]:
     return extra
 
 
+class AdaptiveGate:
+    """A semaphore whose size halves on rate limits and creeps back up on success.
+
+    Lets Midhra start with as many parallel calls as asked for and settle at
+    whatever the provider actually allows, instead of guessing a safe number.
+    """
+
+    def __init__(self, limit: int | None) -> None:
+        self.max = limit
+        self.limit = limit
+        self._active = 0
+        self._wins = 0
+        self._cond = threading.Condition()
+
+    def __enter__(self) -> AdaptiveGate:
+        if self.max is None:
+            return self
+        with self._cond:
+            while self._active >= (self.limit or 1):
+                self._cond.wait()
+            self._active += 1
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self.max is None:
+            return
+        with self._cond:
+            self._active -= 1
+            self._cond.notify_all()
+
+    def shrink(self) -> None:
+        if self.max is None:
+            return
+        with self._cond:
+            self.limit = max(1, (self.limit or 1) // 2)
+            self._wins = 0
+
+    def grow(self) -> None:
+        if self.max is None:
+            return
+        with self._cond:
+            self._wins += 1
+            if self._wins >= (self.limit or 1) and (self.limit or 1) < self.max:
+                self.limit = (self.limit or 1) + 1
+                self._wins = 0
+                self._cond.notify_all()
+
+
 class OpenAICompatibleLLM:
     """Chat-completions client. Thread-safe; share one across worker threads."""
 
@@ -115,6 +165,7 @@ class OpenAICompatibleLLM:
         )
         self._lock = threading.Lock()
         self._next_slot = 0.0
+        self._gate = AdaptiveGate(settings.max_concurrency)
         self.usage: dict[str, float] = {
             "calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0
         }
@@ -131,15 +182,30 @@ class OpenAICompatibleLLM:
             time.sleep(wait)
 
     def complete(self, system: str, user: str, *, max_tokens: int = 1024) -> str:
-        self._throttle()
+        from openai import RateLimitError
+
         extra = request_extras(self.settings)
-        response = self._client.chat.completions.create(
-            model=self.settings.model,
-            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-            temperature=self.settings.temperature,
-            max_tokens=max_tokens,
-            extra_body=extra or None,
-        )
+        for attempt in range(8):
+            self._throttle()
+            with self._gate:
+                try:
+                    response = self._client.chat.completions.create(
+                        model=self.settings.model,
+                        messages=[{"role": "system", "content": system},
+                                  {"role": "user", "content": user}],
+                        temperature=self.settings.temperature,
+                        max_tokens=max_tokens,
+                        extra_body=extra or None,
+                    )
+                except RateLimitError:
+                    # The client already retried with backoff: fewer calls at once.
+                    self._gate.shrink()
+                    if attempt == 7:
+                        raise
+                    time.sleep(min(60.0, 2.0 ** attempt))
+                    continue
+            self._gate.grow()
+            break
         u = getattr(response, "usage", None)
         with self._lock:
             self.usage["calls"] += 1

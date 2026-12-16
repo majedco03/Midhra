@@ -28,6 +28,9 @@ _ENV = {
     "test_command": "MIDHRA_TEST_CMD",
     "requests_per_minute": "MIDHRA_RPM",
     "reasoning": "MIDHRA_REASONING",
+    "judge_model": "MIDHRA_JUDGE_MODEL",
+    "judge_reasoning": "MIDHRA_JUDGE_REASONING",
+    "workers": "MIDHRA_WORKERS",
 }
 
 
@@ -38,10 +41,15 @@ class Config:
     embed_model: str | None = None
     test_command: str | None = None
     threshold: float = 0.85
-    workers: int = 8
+    workers: int = 32
+    """Parallel model calls. Lowered automatically while the provider rate-limits."""
     requests_per_minute: float | None = None
     reasoning: str | None = None
     """off, low, medium or high; None leaves the model's default."""
+    judge_model: str | None = None
+    """A fast model for the pair verdicts; None uses ``model`` for both steps."""
+    judge_reasoning: str | None = None
+    """Reasoning for the judge model; None uses ``reasoning``."""
     exclude: tuple[str, ...] = ()
 
     @classmethod
@@ -62,6 +70,8 @@ class Config:
                 value: object = os.environ[var]
                 if key == "requests_per_minute":
                     value = float(value)  # type: ignore[arg-type]
+                elif key == "workers":
+                    value = int(value)  # type: ignore[arg-type]
                 setattr(cfg, key, value)
         return cfg
 
