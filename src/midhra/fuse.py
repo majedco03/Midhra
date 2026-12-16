@@ -80,6 +80,8 @@ class MergePlan:
     references: int = 0
     """How many references to the removed function were renamed or re-imported."""
     helper: str | None = None
+    alias: str | None = None
+    """The removed name, kept as an alias of the kept function (Python, same file)."""
     mode: str = "replace"
     """``replace`` (delete one, redirect callers) or ``shared-body`` (both stay as
     wrappers around one helper)."""
@@ -273,6 +275,24 @@ def plan_merge(
             indent = ""
         plan.add(keep.path, Edit(keep.start_byte, keep.end_byte, _reindent(fused_code, indent)))
         reserved.setdefault(keep.path, []).append((keep.start_byte, keep.end_byte))
+
+    # 2b. keep the removed name as an alias of the kept one. Code can reach a
+    # function by a name built at run time (getattr(self, f"completions_{cmd}"),
+    # registries, plugin hooks) where no rewrite can see it; the alias keeps
+    # those lookups working while the duplicate body is still gone.
+    if group == "python" and keep.name != remove.name and keep.path == remove.path:
+        ksrc = sources[keep.path]
+        nl = ksrc.find(b"\n", keep.end_byte)
+        kend = len(ksrc) if nl == -1 else nl + 1
+        line_start = ksrc.rfind(b"\n", 0, keep.start_byte) + 1
+        indent = ksrc[line_start : keep.start_byte].decode()
+        if indent.strip():
+            indent = ""
+        alias = f"\n{indent}{remove.name} = {keep.name}\n".encode()
+        if nl == -1:
+            alias = b"\n" + alias
+        plan.add(keep.path, Edit(kend, kend, alias))
+        plan.alias = remove.name
 
     # 3 and 4. references
     old, new = remove.name.encode(), keep.name.encode()
@@ -827,4 +847,6 @@ def merge(
         detail = f"both methods now call {plan.helper}"
     else:
         detail = f"{plan.references} reference(s) updated in {len(files)} file(s)"
+        if plan.alias:
+            detail += f"; {plan.alias} kept as an alias"
     return MergeOutcome(True, "merged", detail, files, backups, touched)
