@@ -76,29 +76,51 @@ class TestMap:
         return cls(tests=data.get("tests", {}), all_tests=data.get("all_tests", 0))
 
 
-def coverage_command(test_command: str, rcfile: Path) -> str:
-    """The test command, run under coverage.py with the given rcfile.
+def test_interpreter(test_command: str) -> str:
+    """The Python that runs the project's tests (not Midhra's own).
 
-    ``python x.py ...``, ``python -m mod ...`` and ``pytest ...`` are rewritten;
-    a leading ``cd dir &&`` is kept. Anything else raises, and the user can
-    give a coverage command of their own instead.
+    The suite needs the project's dependencies, so coverage must run inside the
+    same environment: the command's own ``python``, or the Python next to its
+    ``pytest`` script.
     """
-    prefix, _, rest = test_command.rpartition("&&")
-    prefix = prefix + "&& " if prefix else ""
+    _, _, rest = test_command.rpartition("&&")
     words = shlex.split(rest)
     if not words:
         raise TestScopeError("the test command is empty")
     head = os.path.basename(words[0])
-    cov = f"{shlex.quote(sys.executable)} -m coverage run --rcfile={shlex.quote(str(rcfile))}"
     if head.startswith("python"):
-        tail = words[1:]
-    elif head in ("pytest", "py.test"):
-        tail = ["-m", "pytest", *words[1:]]
-    else:
-        raise TestScopeError(
-            f"don't know how to run {words[0]!r} under coverage; set test_map_command "
-            "to a command that writes per-test coverage contexts"
-        )
+        return words[0]
+    if head in ("pytest", "py.test"):
+        script = words[0] if os.sep in words[0] else (shutil.which(words[0]) or "")
+        if script:
+            for name in ("python", "python3"):
+                candidate = Path(script).resolve().parent / name
+                if candidate.exists():
+                    return str(candidate)
+            first = Path(script).read_text(errors="replace").splitlines()[:1]
+            if first and first[0].startswith("#!"):
+                return first[0][2:].strip().split()[0]
+        return "python3"
+    raise TestScopeError(
+        f"don't know how to run {words[0]!r} under coverage; set test_map_command "
+        "to a command that writes per-test coverage contexts"
+    )
+
+
+def coverage_command(test_command: str, rcfile: Path) -> str:
+    """The test command, run under coverage.py with the given rcfile.
+
+    ``python x.py ...``, ``python -m mod ...`` and ``pytest ...`` are rewritten,
+    keeping the project's own interpreter; a leading ``cd dir &&`` is kept.
+    Anything else raises, and the user can give a coverage command of their own.
+    """
+    prefix, _, rest = test_command.rpartition("&&")
+    prefix = prefix + "&& " if prefix else ""
+    words = shlex.split(rest)
+    python = test_interpreter(test_command)
+    cov = f"{shlex.quote(python)} -m coverage run --rcfile={shlex.quote(str(rcfile))}"
+    head = os.path.basename(words[0])
+    tail = words[1:] if head.startswith("python") else ["-m", "pytest", *words[1:]]
     return prefix + cov + " " + " ".join(shlex.quote(w) for w in tail)
 
 
@@ -125,6 +147,19 @@ def build_test_map(
     rcfile = cov_dir / "coveragerc"
     rcfile.write_text(_RCFILE.format(data_file=data_file, source=root))
     command = map_command or coverage_command(test_command, rcfile)
+    python = sys.executable
+    if not map_command:
+        python = test_interpreter(test_command)
+        check = subprocess.run(
+            f"{test_command.rpartition('&&')[0] + '&&' if '&&' in test_command else ''} "
+            f"{shlex.quote(python)} -c 'import coverage'",
+            shell=True, cwd=root, capture_output=True, text=True,
+        )
+        if check.returncode != 0:
+            raise TestScopeError(
+                f"coverage.py is not installed where the tests run ({python}). Install it "
+                f"there first: {python} -m pip install 'coverage>=7.10'"
+            )
     env = {**os.environ, "COVERAGE_PROCESS_START": str(rcfile), "COVERAGE_RCFILE": str(rcfile)}
     proc = subprocess.run(command, shell=True, cwd=root, env=env, capture_output=True,
                           text=True, timeout=timeout)
