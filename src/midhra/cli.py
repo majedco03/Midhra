@@ -122,6 +122,40 @@ def _llm(cfg: Config, role: str = "describe"):
         raise CliError(str(exc)) from None
 
 
+def _test_map(root: Path, cfg: Config, store: FunctionStore, rebuild: bool = False):
+    """The saved test map, built first (one full run under coverage) if missing."""
+    from midhra.testscope import MAP_FILE, TestMap, TestScopeError, build_test_map
+
+    path = root / STATE_DIR / MAP_FILE
+    test_map = None if rebuild else TestMap.load(path)
+    if test_map is not None:
+        return test_map
+    if not cfg.test_command:
+        raise CliError("No test command is set. Run [bold]midhra init[/] or pass --test-cmd.")
+    with console.status("Running the test suite once under coverage to map tests to "
+                        "functions (only needed once)"):
+        try:
+            test_map = build_test_map(root, store, cfg.test_command, root / STATE_DIR,
+                                      map_command=cfg.test_map_command)
+        except TestScopeError as exc:
+            raise CliError(str(exc)) from None
+    test_map.save(path)
+    console.print(f"[green]✓[/] Test map: {test_map.all_tests} tests across "
+                  f"{len(test_map.tests)} functions")
+    return test_map
+
+
+def cmd_testmap(args: argparse.Namespace) -> int:
+    root, cfg = _root(args), _config(args)
+    with _store(root) as store:
+        _scanner(root, cfg).scan(store)
+        _test_map(root, cfg, store, rebuild=True)
+    if not cfg.scoped_test_command:
+        console.print("Set [bold]scoped_test_command[/] in .midhra/config.toml (the test command "
+                      "with {tests} where the labels go) to use it.")
+    return 0
+
+
 def _scanner(root: Path, cfg: Config) -> Scanner:
     return Scanner(root, exclude=cfg.exclude)
 
@@ -533,16 +567,31 @@ def cmd_fix(args: argparse.Namespace) -> int:
     with _tracked(root, llm, judge) as store:
         index = _index(root, cfg)
         _prepare(root, cfg, store, index, llm)
+        test_command = None if args.no_tests else cfg.test_command
+        test_map = None
+        if test_command and cfg.scoped_test_command and not args.full_tests:
+            test_map = _test_map(root, cfg, store)
         report = fix(
             root, store, index, llm, _scanner(root, cfg),
             threshold=cfg.threshold,
-            test_command=None if args.no_tests else cfg.test_command,
+            test_command=test_command,
             test_batch=args.test_batch,
             max_rounds=args.max_rounds, batch_size=args.batch_size, max_pairs=args.max_pairs,
             workers=cfg.workers,
             confirm=confirm, on_event=on_event, on_round=on_round, judge_llm=judge,
+            test_map=test_map, scoped_test_command=cfg.scoped_test_command if test_map else None,
         )
 
+    if report.test_runs:
+        line = f"{report.test_runs} test run(s)"
+        if report.scoped_runs:
+            line += f", {report.scoped_runs} of them scoped to the changed functions"
+        console.print(f"[dim]{line}.[/]")
+    if report.final_check is True:
+        console.print("[green]✓[/] The full test suite passed on the final result.")
+    elif report.final_check is False:
+        console.print("[yellow]![/] The full suite failed at the end, so every merge was "
+                      "undone and replayed with the full suite.")
     if report.stopped:
         console.print("Stopped. Run [bold]midhra fix[/] again to pick up where you left off.")
     if report.merged:
@@ -836,6 +885,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max-rounds", type=int, default=10, help="stop after N rounds (default 10)")
     s.add_argument("--test-batch", type=int, default=1, metavar="N",
                    help="run the tests once per N merges and bisect failures (default 1: after each)")
+    s.add_argument("--full-tests", action="store_true",
+                   help="run the whole suite for every batch, even if scoped tests are set up")
     model_opts(s)
 
     s = cmd("run", "do everything at once: set up if needed, scan, find and fix", cmd_run)
@@ -848,7 +899,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max-rounds", type=int, default=10, help="stop after N rounds (default 10)")
     s.add_argument("--test-batch", type=int, default=1, metavar="N",
                    help="run the tests once per N merges and bisect failures (default 1: after each)")
+    s.add_argument("--full-tests", action="store_true",
+                   help="run the whole suite for every batch, even if scoped tests are set up")
     model_opts(s)
+
+    s = cmd("testmap", "run the tests once under coverage to learn which tests cover what",
+            cmd_testmap)
+    s.add_argument("--test-cmd", dest="test_command", help="override the test command")
 
     s = cmd("report", "before/after numbers: duplication, size, complexity, cost", cmd_report)
     s.add_argument("--base", default="HEAD",

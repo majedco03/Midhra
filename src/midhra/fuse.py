@@ -96,6 +96,8 @@ class MergeOutcome:
     files: list[str] = field(default_factory=list)
     backups: dict[str, bytes] = field(default_factory=dict, repr=False)
     """Original contents of the changed files, for :func:`restore`."""
+    touched: list[str] = field(default_factory=list)
+    """Ids of the functions the merge edited (before it), to pick the tests that cover them."""
 
 
 # -- planning ---------------------------------------------------------------
@@ -663,6 +665,18 @@ def preview(root: str | Path, plan: MergePlan) -> list[tuple[str, str, str]]:
     return out
 
 
+def touched_functions(store: FunctionStore, plan: MergePlan) -> list[str]:
+    """Ids of the stored functions that any edit of ``plan`` falls inside or overlaps."""
+    ids = {plan.keep.id, plan.remove.id}
+    for path, edits in plan.edits.items():
+        fns = store.find(path=path)
+        for e in edits:
+            for f in fns:
+                if f.start_byte <= e.end and e.start <= f.end_byte:
+                    ids.add(f.id)
+    return sorted(ids)
+
+
 def restore(root: str | Path, backups: dict[str, bytes]) -> None:
     for path, data in backups.items():
         (Path(root) / path).write_bytes(data)
@@ -700,6 +714,7 @@ def merge(
     except (OSError, KeyError) as exc:
         return MergeOutcome(False, "stale", f"{type(exc).__name__}: {exc}")
 
+    touched = touched_functions(store, plan)
     backups = apply_plan(root, plan)
     files = sorted(backups)
     for path in files:
@@ -720,4 +735,4 @@ def merge(
         detail = f"both methods now call {plan.helper}"
     else:
         detail = f"{plan.references} reference(s) updated in {len(files)} file(s)"
-    return MergeOutcome(True, "merged", detail, files, backups)
+    return MergeOutcome(True, "merged", detail, files, backups, touched)
