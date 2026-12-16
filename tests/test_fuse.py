@@ -46,6 +46,8 @@ def test_same_file_python(tmp_path):
         def slug(s):
             return "-".join(s.lower().split())
 
+        make_slug = slug
+
 
         def title(s):
             return slug(s) + slug(s.upper())
@@ -148,6 +150,8 @@ def test_fused_method_is_reindented(tmp_path):
         class Cart:
             def total(self, rate=0.0):
                 return sum(i.price for i in self.items) * (1 + rate)
+
+            total_with_tax = total
 
             def report(self):
                 return self.total(0.1)
@@ -575,3 +579,37 @@ def test_a_group_of_identical_methods_shares_one_helper(tmp_path):
     assert len(helpers) == 1
     for name in ("alpha", "beta", "gamma"):
         assert f"{helpers[0].name}(self, rows)" in read(tmp_path, f"pkg/{name}.py")
+
+
+def test_a_removed_method_stays_reachable_by_name(tmp_path):
+    files = {
+        "cmds.py": """
+            class Commands:
+                def completions_code(self):
+                    words = ["add", "drop"]
+                    words.sort()
+                    return words
+
+                def completions_ask(self):
+                    words = ["add", "drop"]
+                    words.sort()
+                    return words
+
+                def complete(self, cmd):
+                    return getattr(self, f"completions_{cmd}")()
+            """,
+        "check.py": """
+            from cmds import Commands
+            assert Commands().complete("ask") == ["add", "drop"]
+            assert Commands().complete("code") == ["add", "drop"]
+            """,
+    }
+    store = project(tmp_path, files)
+    out = merge(tmp_path, store, fn(store, "Commands.completions_code"),
+                fn(store, "Commands.completions_ask"),
+                test_command=f"{sys.executable} check.py")
+    assert out.merged, out.detail
+    assert "alias" in out.detail
+    code = read(tmp_path, "cmds.py")
+    assert code.count("def completions_") == 1
+    assert "        return words\n\n    completions_ask = completions_code\n\n    def complete" in code

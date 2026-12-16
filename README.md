@@ -109,6 +109,7 @@ It refuses, with a reason, any merge it cannot do safely:
 - **Ambiguous names.** References are found by name, so the removed function's name must be unique among the functions of its language.
 - **Not reachable.** The kept function must be visible wherever the removed one was used: the same class, the same file, the same Go package, or any Python module (imports are rewritten). Cross-module merges in other languages are refused for now.
 - **Python module attributes** (`import util; util.removed()`) and **JavaScript shorthand keys** (`{ removed }`), where a rename would change more than the reference.
+- **Names built at run time** (`getattr(self, f"completions_{cmd}")`, registries, plugin hooks) can't be seen by any static rewrite, so in Python a removed function keeps its name as an alias of the kept one (`completions_ask = completions_code`) in the same class or module. The duplicate body is gone; lookups by name still work.
 - **Names in strings.** A rename is refused when a string elsewhere is exactly the removed name (`getattr(obj, "removed")`, a feature flag check, a registry key), because no static rewrite can follow a lookup by name.
 
 These rules are also checked before judging, from the store alone, so pairs that could never be rewritten cost no model call. A refused or failed merge is recorded and not retried until one of the functions changes.
