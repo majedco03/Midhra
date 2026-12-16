@@ -72,7 +72,19 @@ ATTEMPTS = 3
 
 
 def judge_pair(llm: LLM, pair: Pair) -> Judgment:
-    """Ask up to ``ATTEMPTS`` times; an unusable answer becomes an error judgment."""
+    """Ask up to ``ATTEMPTS`` times; an unusable answer becomes an error judgment.
+
+    A judge with its own ``judge(pair)`` method (a decisions model, see
+    :mod:`midhra.decisions`) is used as is.
+    """
+    custom = getattr(llm, "judge", None)
+    if callable(custom):
+        result = custom(pair)
+        for _ in range(ATTEMPTS - 1):
+            if result.error is None:
+                break
+            result = custom(pair)
+        return result
     result = _judge_once(llm, pair)
     for _ in range(ATTEMPTS - 1):
         if result.error is None:
