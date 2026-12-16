@@ -1,12 +1,32 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
 name = "midhra"
 version = "0.1.0"
-description = "An agent that finds duplicate and near-duplicate functions in a codebase and fuses them."
+description = "Find duplicate functions in AI-bloated code and merge them safely: every merge must pass your tests or it is rolled back."
 readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+authors = [{ name = "Majed AlDajani" }]
+keywords = [
+    "duplicate-code", "code-duplication", "refactoring", "clone-detection",
+    "code-cleanup", "ai-generated-code", "technical-debt", "code-quality",
+    "static-analysis", "tree-sitter", "llm", "deduplicate", "dry",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
 requires-python = ">=3.10"
 dependencies = [
     "tree-sitter>=0.25",
@@ -32,6 +52,12 @@ dependencies = [
     "coverage>=7.10",
     "tomli>=2; python_version < '3.11'",
 ]
+
+[project.urls]
+Homepage = "https://github.com/majedco03/Midhra"
+Source = "https://github.com/majedco03/Midhra"
+Issues = "https://github.com/majedco03/Midhra/issues"
+Documentation = "https://github.com/majedco03/Midhra/blob/main/docs/guide.md"
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
