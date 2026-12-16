@@ -117,6 +117,9 @@ def merge_blocker(store: FunctionStore, keep: FunctionRecord, remove: FunctionRe
         return "the functions are in languages that cannot call each other"
     if (keep.parent is None) != (remove.parent is None) or keep.kind != remove.kind:
         return f"cannot merge a {remove.kind} into a {keep.kind}"
+    if _coincidental(keep, remove):
+        return (f"{keep.name} and {remove.name} are different public names whose one-line "
+                "bodies only agree today; merged, a change to one would change both")
     if is_shared_body(keep, remove):
         # Both methods stay; no call site changes, so names don't matter.
         return _shared_body_too_small(keep, remove)
@@ -154,6 +157,35 @@ def is_shared_body(keep: FunctionRecord, remove: FunctionRecord) -> bool:
         # different classes.
         and (keep.parent != remove.parent or keep.path != remove.path)
     )
+
+
+def _coincidental(keep: FunctionRecord, remove: FunctionRecord) -> bool:
+    """Two public, differently named one-line methods that take no arguments,
+    such as two feature flags that both ``return True`` or two getters that
+    read the same attribute today.
+
+    The names say they mean different things; tying them together would make a
+    later change to one silently change the other.
+    """
+    return (
+        keep.name != remove.name
+        and _takes_nothing(keep)
+        and _takes_nothing(remove)
+        and not keep.name.startswith("_")
+        and not remove.name.startswith("_")
+        and _body_lines(keep) <= 1
+        and _body_lines(remove) <= 1
+    )
+
+
+_NO_PARAMS = re.compile(r"\(\s*(?:(?:self|cls|this)\s*(?::[^,)]*)?)?\s*,?\s*\)")
+
+
+def _takes_nothing(fn: FunctionRecord) -> bool:
+    """A property, flag or getter: no parameters besides self/cls."""
+    sig = " ".join(l for l in (fn.signature or "").splitlines()
+                   if not l.lstrip().startswith("@"))
+    return fn.kind == "method" and bool(_NO_PARAMS.search(sig))
 
 
 def _body_lines(fn: FunctionRecord) -> int:
