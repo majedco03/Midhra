@@ -201,3 +201,24 @@ def test_judge_model_is_separate_from_the_describe_model(tmp_path, monkeypatch):
     judge = cli._llm(cfg, "judge").settings
     assert (judge.model, judge.reasoning, judge.max_concurrency) == ("fast/decider", "off", 32)
     assert cli._llm(Config(model="one"), "judge").settings.model == "one"
+
+
+def test_several_decisions_models_share_the_judging(monkeypatch):
+    import pytest
+
+    from midhra import cli
+    from midhra.config import Config
+    from midhra.decisions import DecisionsJudge, JudgeLanes
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+    one = cli._judge(Config(model="m", judge_model="google/gemini-decision-2"), None)
+    assert isinstance(one, DecisionsJudge)
+    cfg = Config(model="m", judge_model="google/gemini-decision-2, nvidia/nemotron-3.5-decision-8b",
+                 judge_base_url="http://gpu:8000/v1")
+    lanes = cli._judge(cfg, None)
+    assert isinstance(lanes, JudgeLanes)
+    assert [lane.settings.model for lane in lanes.lanes] == [
+        "google/gemini-decision-2", "nvidia/nemotron-3.5-decision-8b"]
+    assert lanes.lanes[1]._url == "http://gpu:8000/v1/decisions"
+    with pytest.raises(cli.CliError):
+        cli._judge(Config(model="m", judge_model="google/gemini-decision-2,qwen/chat"), None)
