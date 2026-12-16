@@ -31,6 +31,7 @@ _ENV = {
     "judge_model": "MIDHRA_JUDGE_MODEL",
     "judge_reasoning": "MIDHRA_JUDGE_REASONING",
     "workers": "MIDHRA_WORKERS",
+    "scoped_test_command": "MIDHRA_SCOPED_TEST_CMD",
 }
 
 
@@ -50,6 +51,12 @@ class Config:
     """A fast model for the pair verdicts; None uses ``model`` for both steps."""
     judge_reasoning: str | None = None
     """Reasoning for the judge model; None uses ``reasoning``."""
+    scoped_test_command: str | None = None
+    """The test command with ``{tests}`` for test labels, to run only the tests a
+    batch of merges can affect (see ``midhra testmap``)."""
+    test_map_command: str | None = None
+    """A command that runs the suite under coverage with per-test contexts, when
+    Midhra can't derive one from ``test_command``."""
     exclude: tuple[str, ...] = ()
 
     @classmethod
