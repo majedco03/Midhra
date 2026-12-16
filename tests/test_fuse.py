@@ -426,3 +426,21 @@ def test_shared_body_survives_an_import_cycle(tmp_path):
     out = merge(tmp_path, store, fn(store, "Cart.total"), fn(store, "Order.total"),
                 test_command=f"{sys.executable} check.py")
     assert out.merged, out.detail
+
+
+def test_refuses_to_rename_a_function_looked_up_by_name(tmp_path):
+    store = project(tmp_path, {"flags.py": """
+        class Features:
+            def supports_shift(self):
+                return self.version >= (18, 0) and not self.legacy
+
+            def supports_shift_v2(self):
+                return self.version >= (18, 0) and not self.legacy
+
+
+        def check(f):
+            return getattr(f, "supports_shift_v2")()
+        """})
+    with pytest.raises(MergeRefused, match="string"):
+        plan_merge(tmp_path, store, fn(store, "Features.supports_shift"),
+                   fn(store, "Features.supports_shift_v2"))

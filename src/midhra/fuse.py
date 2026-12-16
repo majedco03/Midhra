@@ -39,6 +39,13 @@ from midhra.store import FunctionStore
 _IDENTIFIER_TYPES = frozenset(
     {"identifier", "field_identifier", "property_identifier", "simple_identifier", "name"}
 )
+# The text inside a string literal, per grammar. A string that is exactly a
+# function's name is usually a lookup by name: getattr(obj, "name"), a feature
+# flag check, a URL or signal registry.
+_STRING_TEXT_TYPES = frozenset({
+    "string_content", "string_fragment", "string_literal_content",
+    "interpreted_string_literal_content", "raw_string_literal_content",
+})
 # Renaming these would also rename an object key or struct field.
 _SHORTHAND_TYPES = frozenset(
     {
@@ -252,6 +259,10 @@ def plan_merge(
                 continue
             if data[node.start_byte : node.end_byte] != old:
                 continue
+            if rename and node.type in _STRING_TEXT_TYPES:
+                raise MergeRefused(f"{path}:{node.start_point[0] + 1} names {remove.name} in a "
+                                   "string (looked up by name, e.g. getattr), which a rename "
+                                   "cannot follow")
             if node.type in _SHORTHAND_TYPES:
                 raise MergeRefused(f"{path}:{node.start_point[0] + 1} uses {remove.name} as a "
                                    "shorthand object key, which a rename would change")
