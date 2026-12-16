@@ -237,3 +237,33 @@ def test_local_decisions_judge_batches_pairs(monkeypatch):
     assert out[0].keep.name == "b0"
     assert judge.usage["calls"] == 5 and judge.usage["prompt_tokens"] == 50
     assert judge.decide({}, QUESTIONS)["verdict"]["choice"] == "different"
+
+
+def test_judge_lanes_share_pairs_and_retry_on_next_lane():
+    from midhra.decisions import JudgeLanes
+    from midhra.index import Pair
+    from midhra.judge import judge_pairs
+    from midhra.judge import Judgment
+
+    class Lane:
+        def __init__(self, name, fail=False):
+            self.name, self.fail, self.seen = name, fail, []
+            self.usage = {"calls": 0, "cost": 0.0}
+            self.notes = [f"{name} note"]
+
+        def judge(self, pair):
+            self.seen.append(pair)
+            self.usage["calls"] += 1
+            self.usage["cost"] += 0.5
+            if self.fail:
+                return Judgment(pair, "different", pair.a, pair.b, "", None, error="429")
+            return Judgment(pair, "identical", pair.a, pair.b, self.name)
+
+    good, bad = Lane("good"), Lane("bad", fail=True)
+    lanes = JudgeLanes([good, bad])
+    pairs = [Pair(object(), object(), 0.9, "embedding") for _ in range(4)]
+    out = judge_pairs(lanes, pairs, workers=1)
+    assert all(j.verdict == "identical" and not j.error for j in out)
+    assert len(bad.seen) >= 2 and len(good.seen) >= 4
+    assert lanes.usage["calls"] == len(good.seen) + len(bad.seen)
+    assert lanes.notes == ["good note", "bad note"]

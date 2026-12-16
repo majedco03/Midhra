@@ -99,25 +99,37 @@ def _index(root: Path, cfg: Config):
 
 
 def _judge(cfg: Config, describer):
-    """The pair judge: a decisions model when ``judge_model`` names one, else a chat model."""
+    """The pair judge: a decisions model when ``judge_model`` names one, else a chat model.
+
+    Several decisions models, comma separated, share the pairs between them.
+    """
     from midhra.decisions import (
         LOCAL_PREFIX,
         DecisionsJudge,
+        JudgeLanes,
         LocalDecisionsJudge,
         is_decisions_model,
     )
     from midhra.llm import LLMSettings
 
-    if cfg.judge_model and cfg.judge_model.startswith(LOCAL_PREFIX):
-        return LocalDecisionsJudge(cfg.judge_model[len(LOCAL_PREFIX):], chat=describer)
-    if not is_decisions_model(cfg.judge_model):
+    models = [m.strip() for m in (cfg.judge_model or "").split(",") if m.strip()]
+    if len(models) == 1 and models[0].startswith(LOCAL_PREFIX):
+        return LocalDecisionsJudge(models[0][len(LOCAL_PREFIX):], chat=describer)
+    if not models or not all(is_decisions_model(m) for m in models):
+        if len(models) > 1:
+            raise CliError("Only decisions models can share the judging; "
+                           "give one chat model as the judge.")
         return _llm(cfg, "judge")
-    settings = LLMSettings.from_env(model=cfg.judge_model, base_url=cfg.base_url,
-                                    max_concurrency=cfg.workers)
-    if not settings.api_key:
-        raise CliError("No API key found. Add one with [bold]midhra key[/].")
-    # The describing model writes fused code for the pairs it calls fusable.
-    return DecisionsJudge(settings, chat=describer)
+    lanes = []
+    for model in models:
+        settings = LLMSettings.from_env(model=model,
+                                        base_url=cfg.judge_base_url or cfg.base_url,
+                                        max_concurrency=cfg.workers)
+        if not settings.api_key and not cfg.judge_base_url:
+            raise CliError("No API key found. Add one with [bold]midhra key[/].")
+        # The describing model writes fused code for the pairs it calls fusable.
+        lanes.append(DecisionsJudge(settings, chat=describer))
+    return lanes[0] if len(lanes) == 1 else JudgeLanes(lanes)
 
 
 def _llm(cfg: Config, role: str = "describe"):
@@ -872,7 +884,8 @@ def build_parser() -> argparse.ArgumentParser:
         g.add_argument("--workers", type=int,
                        help="parallel LLM calls (default 32; lowered automatically on rate limits)")
         g.add_argument("--judge-model",
-                       help="fast decision model for pair verdicts (default: --model)")
+                       help="fast decision model for pair verdicts (default: --model); "
+                            "several decisions models, comma separated, share the pairs")
         g.add_argument("--judge-reasoning", choices=["off", "low", "medium", "high"],
                        help="thinking effort for the judge model (default: --reasoning)")
         g.add_argument("--reasoning", choices=["off", "low", "medium", "high"],
