@@ -113,7 +113,8 @@ def merge_blocker(store: FunctionStore, keep: FunctionRecord, remove: FunctionRe
     if (keep.parent is None) != (remove.parent is None) or keep.kind != remove.kind:
         return f"cannot merge a {remove.kind} into a {keep.kind}"
     if is_shared_body(keep, remove):
-        return None  # both methods stay; no call site changes, so names don't matter
+        # Both methods stay; no call site changes, so names don't matter.
+        return _shared_body_too_small(keep, remove)
     languages = _GROUP_LANGUAGES.get(group, {remove.language})
     for lang in languages:
         for f in store.find(name=remove.name, language=lang):
@@ -145,6 +146,33 @@ def is_shared_body(keep: FunctionRecord, remove: FunctionRecord) -> bool:
         and keep.kind == remove.kind == "method"
         and keep.parent != remove.parent
     )
+
+
+def _body_lines(fn: FunctionRecord) -> int:
+    """Non-blank lines of a function after its decorators and signature."""
+    lines = [l for l in fn.code.splitlines() if l.strip()]
+    while lines and lines[0].lstrip().startswith("@"):
+        lines.pop(0)
+    sig = [l for l in (fn.signature or "").splitlines() if l.strip()]
+    header = max(1, sum(1 for l in sig if not l.lstrip().startswith("@")))
+    return max(0, len(lines) - header)
+
+
+def _shared_body_too_small(keep: FunctionRecord, remove: FunctionRecord) -> str | None:
+    """Why sharing these bodies would not make the code smaller, or None.
+
+    Sharing turns two bodies into one helper (its body plus a def line) and two
+    one-line wrapper bodies, plus a call-time import when the classes live in
+    different modules. Below about four lines a body costs more to share than
+    to keep.
+    """
+    saved = _body_lines(keep) + _body_lines(remove) - (_body_lines(keep) + 1) - 2
+    if keep.path != remove.path:
+        saved -= 1
+    if saved < 1:
+        return (f"the bodies are too short to share: a helper and two wrappers would not "
+                f"make the code smaller ({saved:+d} lines)")
+    return None
 
 
 def pair_blocker(store: FunctionStore, a: FunctionRecord, b: FunctionRecord) -> str | None:
@@ -339,6 +367,9 @@ def _param_shape(params: Node, data: bytes) -> list[tuple[str, str]]:
     return shape
 
 
+_ZERO_ARG_SUPER = r"\bsuper\(\s*\)|\b__class__\b"
+
+
 def _forward(shape: list[tuple[str, str]]) -> str:
     args = []
     for kind, name in shape:
@@ -384,13 +415,24 @@ def _plan_shared_body(
         raise MergeRefused("the two methods take different keyword-only parameters")
 
     body_src = kdata[kfn.start_byte : kfn.end_byte].decode()
+    # Zero-argument super() and __class__ only work inside a class body. The
+    # helper gets the class as a parameter named __class__ instead (an ordinary
+    # name outside a class), each wrapper passes its own, and super() becomes
+    # super(__class__, self): the same lookup, made explicit.
+    needs_class = False
     for data, fn in ((kdata, kfn), (rdata, rfn)):
         text = data[fn.start_byte : fn.end_byte].decode()
-        if re.search(r"\bsuper\(\s*\)|\b__class__\b", text):
-            raise MergeRefused("the method uses zero-argument super() or __class__, which only "
-                               "work inside a class body")
+        if re.search(_ZERO_ARG_SUPER, text):
+            needs_class = True
         if re.search(r"\.__[A-Za-z0-9]\w*(?<!__)\b", text):
             raise MergeRefused("the method uses name-mangled __private attributes")
+
+    too_small = _shared_body_too_small(keep, remove)
+    if too_small:
+        raise MergeRefused(too_small)
+    first = next((n for k, n in kshape if k == "positional"), None)
+    if needs_class and first is None:
+        raise MergeRefused("the method uses super() or __class__ but takes no self or cls")
 
     helper = _shared_name(store, keep)
     is_async = any(c.type == "async" for c in kfn.children)
@@ -408,6 +450,9 @@ def _plan_shared_body(
     if not lines or not name_re.match(lines[0]):
         raise MergeRefused("could not turn the method into a helper function")
     lines[0] = name_re.sub(rf"\g<1>{helper}", lines[0], count=1)
+    if needs_class:
+        lines[0] = re.sub(rf"({re.escape(helper)}\s*\(\s*)", r"\g<1>__class__, ", lines[0], count=1)
+        lines = [re.sub(r"\bsuper\(\s*\)", f"super(__class__, {first})", line) for line in lines]
     helper_code = "\n".join(lines) + "\n"
 
     plan = MergePlan(keep, remove)
@@ -421,7 +466,10 @@ def _plan_shared_body(
         if body.start_point[0] == fn.start_point[0]:  # one-line def
             def_line_start = data.rfind(b"\n", 0, fn.start_byte) + 1
             indent = data[def_line_start : fn.start_byte].decode() + "    "
-        call = f"{helper}({_forward(shape)})"
+        args = _forward(shape)
+        if needs_class:
+            args = "__class__, " + args
+        call = f"{helper}({args})"
         # A cross-module helper is imported inside the wrapper, at call time:
         # a top-level import could close an import cycle between the modules.
         lead = f"\n{indent}{local_import}" if local_import else ""

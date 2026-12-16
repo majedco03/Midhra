@@ -311,7 +311,10 @@ def test_methods_of_different_classes_share_one_body(tmp_path):
                 @property
                 def total(self):
                     # sum of prices
-                    return sum(i.price for i in self.items)
+                    total = 0
+                    for i in self.items:
+                        total += i.price
+                    return total
 
 
             def unrelated():
@@ -321,7 +324,11 @@ def test_methods_of_different_classes_share_one_body(tmp_path):
             class Order:
                 @property
                 def total(self):
-                    return sum(item.price for item in self.items)
+                    total = 0
+                    for item in self.items:
+                        if item:
+                            total += item.price
+                    return total
 
                 def count(self, *, paid=False):
                     return len(self.items)
@@ -360,18 +367,8 @@ def test_methods_of_different_classes_share_one_body(tmp_path):
     assert fn(store, "Order.total").extra.get("trivial")
 
 
-def test_shared_body_refuses_super_and_mismatched_parameters(tmp_path):
+def test_shared_body_refuses_mismatched_parameters(tmp_path):
     store = project(tmp_path, {"m.py": """
-        class A(Base):
-            def run(self, x):
-                return super().run(x) + 1
-
-
-        class B(Base):
-            def run(self, x):
-                return super().run(x) + 1
-
-
         class C:
             def go(self, x, *, fast):
                 return x
@@ -381,10 +378,55 @@ def test_shared_body_refuses_super_and_mismatched_parameters(tmp_path):
             def go(self, x, y):
                 return x
         """})
-    with pytest.raises(MergeRefused, match="super"):
-        plan_merge(tmp_path, store, fn(store, "A.run"), fn(store, "B.run"))
     with pytest.raises(MergeRefused, match="differently shaped"):
         plan_merge(tmp_path, store, fn(store, "C.go"), fn(store, "D.go"))
+
+
+def test_shared_body_keeps_zero_argument_super_working(tmp_path):
+    files = {
+        "m.py": """
+            class Base:
+                def run(self, x):
+                    return x * 10
+
+
+            class A(Base):
+                def run(self, x):
+                    total = super().run(x)
+                    total += 1
+                    if __class__ is not A:
+                        total = -1
+                    return total
+
+
+            class B(Base):
+                def run(self, x):
+                    total = super().run(x)
+                    total += 1
+                    if __class__ is not A:
+                        total = -1
+                    return total
+
+
+            class A2(A):
+                def run(self, x):
+                    return super().run(x) * 2
+            """,
+        "check.py": """
+            from m import A, A2, B
+            assert A().run(2) == 21
+            assert B().run(2) == -1
+            assert A2().run(2) == 42
+            """,
+    }
+    store = project(tmp_path, files)
+    out = merge(tmp_path, store, fn(store, "A.run"), fn(store, "B.run"),
+                test_command=f"{sys.executable} check.py")
+    assert out.merged, out.detail
+    code = read(tmp_path, "m.py")
+    assert "def _shared_run(__class__, self, x):" in code
+    assert "super(__class__, self).run(x)" in code
+    assert code.count("return _shared_run(__class__, self, x)") == 2
 
 
 def test_shared_body_survives_an_import_cycle(tmp_path):
@@ -398,7 +440,11 @@ def test_shared_body_survives_an_import_cycle(tmp_path):
 
             class Cart:
                 def total(self):
-                    return sum(i.price for i in self.items) * TAX
+                    total = 0
+                    for i in self.items:
+                        if i:
+                            total += i.price
+                    return total * TAX
             """,
         "shop/order.py": """
             TAX = 2
@@ -406,7 +452,11 @@ def test_shared_body_survives_an_import_cycle(tmp_path):
 
             class Order:
                 def total(self):
-                    return sum(i.price for i in self.items) * TAX
+                    total = 0
+                    for i in self.items:
+                        if i:
+                            total += i.price
+                    return total * TAX
             """,
         "check.py": """
             from shop.order import Order
@@ -444,3 +494,18 @@ def test_refuses_to_rename_a_function_looked_up_by_name(tmp_path):
     with pytest.raises(MergeRefused, match="string"):
         plan_merge(tmp_path, store, fn(store, "Features.supports_shift"),
                    fn(store, "Features.supports_shift_v2"))
+
+
+def test_shared_body_refuses_bodies_too_short_to_save_lines(tmp_path):
+    store = project(tmp_path, {"m.py": """
+        class A:
+            def path(self):
+                return self.root + "/" + self.name
+
+
+        class B:
+            def path(self):
+                return self.root + "/" + self.name
+        """})
+    with pytest.raises(MergeRefused, match="too short"):
+        plan_merge(tmp_path, store, fn(store, "A.path"), fn(store, "B.path"))

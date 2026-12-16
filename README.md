@@ -86,7 +86,7 @@ The LLM decides *whether* two functions merge, and writes the fused function whe
 
 Then it checks every edited file still parses, runs the tests, and restores every file if either fails.
 
-**Methods of different classes** (Python) are merged differently, since callers reach each method through an object of its own class and neither can be deleted. The shared body moves into one module-level helper, `_shared_<name>(self, ...)`, next to the kept class, and both methods become one-line wrappers that call it. No call site changes. It is refused when the body uses zero-argument `super()`, `__class__` or name-mangled `__private` attributes, which only work inside a class body, or when the two methods take differently shaped parameters.
+**Methods of different classes** (Python) are merged differently, since callers reach each method through an object of its own class and neither can be deleted. The shared body moves into one module-level helper, `_shared_<name>(self, ...)`, next to the kept class, and both methods become one-line wrappers that call it. No call site changes. Zero-argument `super()` and `__class__` keep working: the helper takes the class as a parameter named `__class__`, each wrapper passes its own, and `super()` becomes `super(__class__, self)`. It is refused when the body uses name-mangled `__private` attributes, when the two methods take differently shaped parameters, or when the bodies are too short for sharing to make the code smaller (under about four lines, a helper and two wrappers add more than they remove).
 
 It refuses, with a reason, any merge it cannot do safely:
 
