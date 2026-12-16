@@ -88,6 +88,8 @@ def _tracked(root: Path, *llms):
                 usage = getattr(llm, "usage", None)
                 if usage:
                     store.add_usage(usage)
+                for note in getattr(llm, "notes", ()):
+                    console.print(f"[yellow]![/] {escape(note)}")
 
 
 def _index(root: Path, cfg: Config):

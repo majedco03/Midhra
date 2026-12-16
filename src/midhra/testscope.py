@@ -29,6 +29,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from midhra.config import test_env
 from midhra.store import FunctionStore
 
 MAP_FILE = "testmap.json"
@@ -153,14 +154,15 @@ def build_test_map(
         check = subprocess.run(
             f"{test_command.rpartition('&&')[0] + '&&' if '&&' in test_command else ''} "
             f"{shlex.quote(python)} -c 'import coverage'",
-            shell=True, cwd=root, capture_output=True, text=True,
+            shell=True, cwd=root, env=test_env(), capture_output=True, text=True,
         )
         if check.returncode != 0:
             raise TestScopeError(
                 f"coverage.py is not installed where the tests run ({python}). Install it "
                 f"there first: {python} -m pip install 'coverage>=7.10'"
             )
-    env = {**os.environ, "COVERAGE_PROCESS_START": str(rcfile), "COVERAGE_RCFILE": str(rcfile)}
+    # The project's tests never see the model API key.
+    env = {**test_env(), "COVERAGE_PROCESS_START": str(rcfile), "COVERAGE_RCFILE": str(rcfile)}
     proc = subprocess.run(command, shell=True, cwd=root, env=env, capture_output=True,
                           text=True, timeout=timeout)
     if proc.returncode != 0:
