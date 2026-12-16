@@ -79,6 +79,8 @@ Thinking models write a hidden reasoning trace before every answer, which can ma
 
 **A separate decision model for judging.** Describing needs a model that reads code well; judging a pair needs a quick verdict. Set `judge_model` (or `--judge-model`, `MIDHRA_JUDGE_MODEL`) to a fast non-reasoning model and keep `model` for descriptions. The verdict is the same three-way answer either way: identical, fusable (with the fused code) or different.
 
+**Decisions models.** A `judge_model` such as `google/gemini-decision-2` or `liquid/d1.3-ultra` is called through OpenRouter's Decisions API, which answers the verdict as a typed choice with probabilities in about half a second and bills mostly input tokens. It can't write code, so for the rare pair it calls fusable, the describing model writes the fused version and has the final word; identical pairs need no code.
+
 **Parallel calls.** Every description and every verdict is independent, so Midhra sends 32 at a time by default (`workers`, `--workers`, `MIDHRA_WORKERS`). When the provider rate-limits, it halves the number in flight and grows it back as calls succeed, so you can set it high and let it settle.
 
 **Scoped tests.** Most tests never touch a given function. `midhra testmap` runs your suite once under coverage.py with one context per test, and records which tests run each function. Set `scoped_test_command` to your test command with `{tests}` where the test labels go, and each batch of merges runs only the tests that cover the functions it edited:
