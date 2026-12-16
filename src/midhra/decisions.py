@@ -171,6 +171,40 @@ def pair_state(pair: Pair) -> dict[str, Any]:
     return {"function_A": _describe(pair.a), "function_B": _describe(pair.b)}
 
 
+class JudgeLanes:
+    """Several decisions models sharing the pairs. Providers rate-limit each
+    model on its own, so every lane adds throughput; each keeps its own
+    adaptive gate. A failed call is retried on the next lane."""
+
+    def __init__(self, lanes: list[Any]) -> None:
+        if not lanes:
+            raise ValueError("JudgeLanes needs at least one judge")
+        self.lanes = lanes
+        self._next = 0
+        self._lock = threading.Lock()
+
+    def _lane(self) -> Any:
+        with self._lock:
+            lane = self.lanes[self._next % len(self.lanes)]
+            self._next += 1
+        return lane
+
+    def judge(self, pair: Pair) -> Judgment:
+        return self._lane().judge(pair)
+
+    @property
+    def usage(self) -> dict[str, float]:
+        total: dict[str, float] = {}
+        for lane in self.lanes:
+            for k, v in (getattr(lane, "usage", None) or {}).items():
+                total[k] = total.get(k, 0) + v
+        return total
+
+    @property
+    def notes(self) -> list[str]:
+        return [n for lane in self.lanes for n in getattr(lane, "notes", ())]
+
+
 LOCAL_PREFIX = "local:"
 
 

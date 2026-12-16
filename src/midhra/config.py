@@ -30,6 +30,7 @@ _ENV = {
     "reasoning": "MIDHRA_REASONING",
     "judge_model": "MIDHRA_JUDGE_MODEL",
     "judge_reasoning": "MIDHRA_JUDGE_REASONING",
+    "judge_base_url": "MIDHRA_JUDGE_BASE_URL",
     "workers": "MIDHRA_WORKERS",
     "scoped_test_command": "MIDHRA_SCOPED_TEST_CMD",
 }
@@ -48,7 +49,11 @@ class Config:
     reasoning: str | None = None
     """off, low, medium or high; None leaves the model's default."""
     judge_model: str | None = None
-    """A fast model for the pair verdicts; None uses ``model`` for both steps."""
+    """A fast model for the pair verdicts; None uses ``model`` for both steps.
+    Several decisions models, comma separated, share the pairs between them."""
+    judge_base_url: str | None = None
+    """Where the judge is served, such as a self-hosted decisions server;
+    None uses ``base_url``."""
     judge_reasoning: str | None = None
     """Reasoning for the judge model; None uses ``reasoning``."""
     scoped_test_command: str | None = None
