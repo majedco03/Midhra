@@ -56,7 +56,7 @@ Other commands: `midhra list` (functions found), `midhra show <id>` (one functio
 - **OpenRouter.** Run `midhra key` and paste your key at the hidden prompt. It checks the key with OpenRouter (no tokens spent) and saves it as `OPENROUTER_API_KEY` in the repo's `.env`, readable only by you and ignored by git. `midhra key --check` tests the saved key, `midhra key --remove` deletes it, and `echo $KEY | midhra key --stdin` works in scripts. Models ending in `:free` cost nothing but are rate limited, so also set `MIDHRA_RPM=15`.
 - **Ollama.** Fully local and free: `ollama pull qwen2.5-coder:7b`, then `midhra init --provider ollama`.
 
-API keys only ever come from the environment or `.env`, never from the config file. Environment variables override the config: `MIDHRA_MODEL`, `MIDHRA_BASE_URL`, `MIDHRA_API_KEY` (or `OPENROUTER_API_KEY`, `OPENAI_API_KEY`), `MIDHRA_EMBED_MODEL`, `MIDHRA_TEST_CMD`, `MIDHRA_RPM`, `MIDHRA_REASONING`. So do flags such as `--model` and `--threshold`.
+API keys only ever come from the environment or `.env`, never from the config file. Environment variables override the config: `MIDHRA_MODEL`, `MIDHRA_BASE_URL`, `MIDHRA_API_KEY` (or `OPENROUTER_API_KEY`, `OPENAI_API_KEY`), `MIDHRA_EMBED_MODEL`, `MIDHRA_TEST_CMD`, `MIDHRA_RPM`, `MIDHRA_REASONING`, `MIDHRA_JUDGE_MODEL`, `MIDHRA_JUDGE_REASONING`, `MIDHRA_WORKERS`, `MIDHRA_SCOPED_TEST_CMD`. So do flags such as `--model` and `--threshold`.
 
 Embeddings never go through the API. They run locally with a Hugging Face model through sentence-transformers, `BAAI/bge-small-en-v1.5` by default (downloaded once from the Hub, about 130 MB, then cached). Choose another with `MIDHRA_EMBED_MODEL` or `--embed-model`, e.g. `sentence-transformers/all-MiniLM-L6-v2` (smaller) or `BAAI/bge-base-en-v1.5` (better, slower). Changing the model re-embeds everything.
 
@@ -74,6 +74,22 @@ with FunctionStore("midhra.db") as store:
 ```
 
 Thinking models write a hidden reasoning trace before every answer, which can make each call ten times slower. Describing and judging functions rarely needs it, so pick a non-reasoning model, or turn thinking off with `--reasoning off` (or `reasoning = "off"` in the config, or `MIDHRA_REASONING=off`). `low`, `medium` and `high` set the effort for models that support it.
+
+## Speed
+
+**A separate decision model for judging.** Describing needs a model that reads code well; judging a pair needs a quick verdict. Set `judge_model` (or `--judge-model`, `MIDHRA_JUDGE_MODEL`) to a fast non-reasoning model and keep `model` for descriptions. The verdict is the same three-way answer either way: identical, fusable (with the fused code) or different.
+
+**Parallel calls.** Every description and every verdict is independent, so Midhra sends 32 at a time by default (`workers`, `--workers`, `MIDHRA_WORKERS`). When the provider rate-limits, it halves the number in flight and grows it back as calls succeed, so you can set it high and let it settle.
+
+**Scoped tests.** Most tests never touch a given function. `midhra testmap` runs your suite once under coverage.py with one context per test, and records which tests run each function. Set `scoped_test_command` to your test command with `{tests}` where the test labels go, and each batch of merges runs only the tests that cover the functions it edited:
+
+```toml
+# .midhra/config.toml
+test_command = "python tests/runtests.py"
+scoped_test_command = "python tests/runtests.py {tests}"   # or "pytest {tests}"
+```
+
+When no test covers an edited function, the batch runs the tests that cover anything in the edited files, and when nothing does, the full suite. The full suite always runs once at the end; if it fails there, every merge is undone and replayed with the full suite, so the result you get has passed all of it. `--full-tests` turns scoping off for a run. unittest-style labels (`python -m unittest`, Django's `runtests.py`) and pytest node ids are supported; for other runners set `test_map_command` to a command that writes per-test coverage contexts.
 
 ## The rewrite tool
 
