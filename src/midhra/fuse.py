@@ -146,7 +146,10 @@ def is_shared_body(keep: FunctionRecord, remove: FunctionRecord) -> bool:
     return (
         keep.language == remove.language == "python"
         and keep.kind == remove.kind == "method"
-        and keep.parent != remove.parent
+        # A Python class lives in one file: two classes with the same name in
+        # different modules (one DatabaseOperations per database backend) are
+        # different classes.
+        and (keep.parent != remove.parent or keep.path != remove.path)
     )
 
 
@@ -460,22 +463,7 @@ def _plan_shared_body(
     plan = MergePlan(keep, remove)
 
     def wrapper(data: bytes, fn: Node, shape, local_import: str = "") -> bytes:
-        body = fn.child_by_field_name("body")
-        colon = next(c for c in fn.children if c.type == ":")
-        header = data[fn.start_byte : colon.end_byte].decode()
-        line_start = data.rfind(b"\n", 0, body.start_byte) + 1
-        indent = re.match(r"[ \t]*", data[line_start:].decode()).group(0)
-        if body.start_point[0] == fn.start_point[0]:  # one-line def
-            def_line_start = data.rfind(b"\n", 0, fn.start_byte) + 1
-            indent = data[def_line_start : fn.start_byte].decode() + "    "
-        args = _forward(shape)
-        if needs_class:
-            args = "__class__, " + args
-        call = f"{helper}({args})"
-        # A cross-module helper is imported inside the wrapper, at call time:
-        # a top-level import could close an import cycle between the modules.
-        lead = f"\n{indent}{local_import}" if local_import else ""
-        return f"{header}{lead}\n{indent}return {'await ' if is_async else ''}{call}".encode()
+        return _wrapper(data, fn, shape, helper, is_async, needs_class, local_import)
 
     plan.add(keep.path, Edit(kfn.start_byte, kfn.end_byte, wrapper(kdata, kfn, kshape)))
     local_import = ""
@@ -494,6 +482,100 @@ def _plan_shared_body(
     plan.references = 2
     plan.mode = "shared-body"
     plan.helper = helper
+    return plan
+
+
+def _wrapper(data: bytes, fn: Node, shape, helper: str, is_async: bool, needs_class: bool,
+             local_import: str = "") -> bytes:
+    """The method ``fn`` rewritten as a one-line call to the shared ``helper``."""
+    body = fn.child_by_field_name("body")
+    colon = next(c for c in fn.children if c.type == ":")
+    header = data[fn.start_byte : colon.end_byte].decode()
+    line_start = data.rfind(b"\n", 0, body.start_byte) + 1
+    indent = re.match(r"[ \t]*", data[line_start:].decode()).group(0)
+    if body.start_point[0] == fn.start_point[0]:  # one-line def
+        def_line_start = data.rfind(b"\n", 0, fn.start_byte) + 1
+        indent = data[def_line_start : fn.start_byte].decode() + "    "
+    args = _forward(shape)
+    if needs_class:
+        args = "__class__, " + args
+    call = f"{helper}({args})"
+    # A cross-module helper is imported inside the wrapper, at call time:
+    # a top-level import could close an import cycle between the modules.
+    lead = f"\n{indent}{local_import}" if local_import else ""
+    return f"{header}{lead}\n{indent}return {'await ' if is_async else ''}{call}".encode()
+
+
+_CALLS_HELPER = re.compile(r"return (?:await )?(_shared_\w+)\(")
+
+
+def shared_helper_of(store: FunctionStore, wrapper: FunctionRecord) -> FunctionRecord | None:
+    """The ``_shared_…`` helper a wrapper Midhra wrote delegates to, if it is one."""
+    m = _CALLS_HELPER.search(wrapper.code)
+    if not m or wrapper.extra.get("trivial") is not True:
+        return None
+    found = [f for f in store.find(name=m.group(1)) if f.name == m.group(1) and f.parent is None]
+    if len(found) > 1:
+        same = [f for f in found if f.path == wrapper.path]
+        imported = re.search(rf"from ([\w.]+) import {re.escape(m.group(1))}\b", wrapper.code)
+        if not same and imported:
+            mod = imported.group(1).lstrip(".").replace(".", "/")
+            same = [f for f in found if f.path.endswith(mod + ".py")]
+        found = same
+    return found[0] if len(found) == 1 else None
+
+
+def plan_join(
+    root: str | Path, store: FunctionStore, helper: FunctionRecord, member: FunctionRecord
+) -> MergePlan:
+    """Make ``member`` one more wrapper around an existing shared ``helper``.
+
+    A group of identical methods (one ``as_oracle`` per expression class) is
+    merged pair by pair. Once the first pair shares a helper, each further
+    member joins that helper instead of starting a new one.
+    """
+    from midhra.languages import spec_by_name
+
+    root = Path(root)
+    if member.language != "python" or member.kind != "method":
+        raise MergeRefused("only Python methods can join a shared helper")
+    known = store.file_hashes()
+    data = (root / member.path).read_bytes()
+    hdata = (root / helper.path).read_bytes()
+    for path, d in ((member.path, data), (helper.path, hdata)):
+        if hashlib.sha256(d).hexdigest() != known.get(path):
+            raise MergeRefused(f"{path} changed since the last scan")
+    if data[member.start_byte : member.end_byte].decode("utf-8", "replace") != member.code:
+        raise MergeRefused(f"{member.qualified_name} is not where the store says it is")
+    parser = parser_for(spec_by_name("python"))
+    tree, htree = parser.parse(data), parser.parse(hdata)
+    fn = _function_node(tree.root_node, member.start_byte)
+    hfn = _function_node(htree.root_node, helper.start_byte)
+    shape = _param_shape(fn.child_by_field_name("parameters"), data)
+    hshape = _param_shape(hfn.child_by_field_name("parameters"), hdata)
+    needs_class = bool(hshape) and hshape[0] == ("positional", "__class__")
+    if needs_class:
+        hshape = hshape[1:]
+    if [k for k, _ in shape] != [k for k, _ in hshape] or \
+            [n for k, n in shape if k == "keyword"] != [n for k, n in hshape if k == "keyword"]:
+        raise MergeRefused("the method's parameters don't match the shared helper's")
+    text = member.code
+    if re.search(r"\.__[A-Za-z0-9]\w*(?<!__)\b", text):
+        raise MergeRefused("the method uses name-mangled __private attributes")
+    saved = _body_lines(member) - 1 - (1 if member.path != helper.path else 0)
+    if saved < 1:
+        raise MergeRefused("the body is too short for joining the shared helper to save lines")
+    local_import = ""
+    if member.path != helper.path:
+        local_import = f"from {_import_source(member.path, helper.path)} import {helper.name}"
+    is_async = any(c.type == "async" for c in hfn.children)
+    plan = MergePlan(helper, member)
+    plan.add(member.path, Edit(fn.start_byte, fn.end_byte,
+                               _wrapper(data, fn, shape, helper.name, is_async, needs_class,
+                                        local_import)))
+    plan.references = 1
+    plan.mode = "shared-body"
+    plan.helper = helper.name
     return plan
 
 
@@ -705,10 +787,16 @@ def merge(
     fused_code: str | None = None,
     *,
     test_command: str | None = None,
+    join: bool = False,
 ) -> MergeOutcome:
-    """Plan, apply, verify. Leaves the code base unchanged unless everything passes."""
+    """Plan, apply, verify. Leaves the code base unchanged unless everything passes.
+
+    With ``join``, ``keep`` is an existing shared helper and ``remove`` becomes
+    one more wrapper around it (see :func:`plan_join`).
+    """
     try:
-        plan = plan_merge(root, store, keep, remove, fused_code)
+        plan = plan_join(root, store, keep, remove) if join else \
+            plan_merge(root, store, keep, remove, fused_code)
     except MergeRefused as exc:
         return MergeOutcome(False, "refused", str(exc))
     except (OSError, KeyError) as exc:
@@ -731,7 +819,9 @@ def merge(
         if not ok:
             restore(root, backups)
             return MergeOutcome(False, "tests-failed", output, files)
-    if plan.mode == "shared-body":
+    if join:
+        detail = f"now also calls {plan.helper}"
+    elif plan.mode == "shared-body":
         detail = f"both methods now call {plan.helper}"
     else:
         detail = f"{plan.references} reference(s) updated in {len(files)} file(s)"
