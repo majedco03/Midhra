@@ -65,7 +65,8 @@ def _root(args: argparse.Namespace) -> Path:
 
 def _config(args: argparse.Namespace) -> Config:
     cfg = Config.load(_root(args))
-    for name in ("model", "base_url", "embed_model", "threshold", "workers", "test_command",
+    for name in ("model", "base_url", "embed_model", "threshold", "prefilter", "workers",
+                 "test_command",
                  "reasoning", "judge_model", "judge_reasoning"):
         value = getattr(args, name, None)
         if value is not None:
@@ -458,13 +459,17 @@ def cmd_find(args: argparse.Namespace) -> int:
 
             findings = find_duplicates(
                 store, index, judge, threshold=cfg.threshold, batch_size=args.batch_size,
-                max_pairs=args.max_pairs, workers=cfg.workers, on_batch=on_batch,
+                max_pairs=args.max_pairs, workers=cfg.workers, prefilter=cfg.prefilter,
+                on_batch=on_batch,
                 on_judged=lambda _j: progress.advance(task),
             )
 
     if not findings.judgments:
         extra = (f" ({findings.skipped} similar pairs can't be rewritten safely, so they were "
                  "skipped)") if findings.skipped else ""
+        if findings.filtered:
+            extra += (f" ({findings.filtered} similar pairs are written too differently to "
+                      "merge, so they were skipped)")
         console.print(f"[green]✓[/] Nothing to merge above {cfg.threshold} similarity.{extra}")
         return 0
 
@@ -504,6 +509,9 @@ def cmd_find(args: argparse.Namespace) -> int:
     if findings.skipped:
         summary += (f", {findings.skipped} skipped without a model call because they "
                     "could not be rewritten safely")
+    if findings.filtered:
+        summary += (f", {findings.filtered} skipped without a model call because their code "
+                    "is written too differently")
     if different and not args.all:
         summary += " [dim](--all shows every pair)[/]"
     console.print(summary + ".")
@@ -618,6 +626,7 @@ def cmd_fix(args: argparse.Namespace) -> int:
             workers=cfg.workers,
             confirm=confirm, on_event=on_event, on_round=on_round, judge_llm=judge,
             test_map=test_map, scoped_test_command=cfg.scoped_test_command if test_map else None,
+            prefilter=cfg.prefilter,
         )
 
     if report.test_runs:
@@ -894,6 +903,9 @@ def build_parser() -> argparse.ArgumentParser:
     def pair_opts(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--threshold", type=float,
                         help="how similar two functions must be to compare them (default 0.85)")
+        sp.add_argument("--prefilter", type=float,
+                        help="skip pairs whose code is written less alike than this, "
+                             "0 to 1, without a model call (default 0.5; 0 judges all)")
         sp.add_argument("--batch-size", type=int, default=50,
                         help="pairs sent to the model at a time (default 50)")
         sp.add_argument("--max-pairs", type=int, default=None,
