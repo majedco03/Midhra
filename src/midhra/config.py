@@ -134,6 +134,27 @@ def load_dotenv(path: str | Path) -> list[str]:
     return loaded
 
 
+_SECRET_VARS = ("MIDHRA_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY")
+
+
+def test_env(environ: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment for the project's own commands (tests, coverage), minus Midhra's.
+
+    The project's test code must never see the model API key: it could read or
+    spend it, and its presence can change what the tests do. Removes Midhra's
+    key variables, every ``MIDHRA_*`` setting, and any other variable holding
+    the same value as one of the keys (a key saved under another name in .env).
+    """
+    env = dict(os.environ if environ is None else environ)
+    secrets = {env[v] for v in _SECRET_VARS if env.get(v)}
+    for name in list(env):
+        if name.startswith("MIDHRA_") or name in _SECRET_VARS or (
+            secrets and env[name] in secrets
+        ):
+            del env[name]
+    return env
+
+
 def ensure_gitignored(root: str | Path, entries: tuple[str, ...] = (".midhra/", ".env")) -> list[str]:
     """Add entries to the repo's .gitignore if missing. Returns what was added."""
     path = Path(root) / ".gitignore"

@@ -166,6 +166,8 @@ class OpenAICompatibleLLM:
         self._lock = threading.Lock()
         self._next_slot = 0.0
         self._gate = AdaptiveGate(settings.max_concurrency)
+        self.notes: list[str] = []
+        """Things worth telling the user once, such as a setting the model refused."""
         self.usage: dict[str, float] = {
             "calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0
         }
@@ -182,7 +184,7 @@ class OpenAICompatibleLLM:
             time.sleep(wait)
 
     def complete(self, system: str, user: str, *, max_tokens: int = 1024) -> str:
-        from openai import RateLimitError
+        from openai import BadRequestError, RateLimitError
 
         extra = request_extras(self.settings)
         for attempt in range(8):
@@ -197,6 +199,19 @@ class OpenAICompatibleLLM:
                         max_tokens=max_tokens,
                         extra_body=extra or None,
                     )
+                except BadRequestError as exc:
+                    # Some models can't turn thinking off ("Reasoning is mandatory"):
+                    # use the lowest level instead, once, for every later call too.
+                    if self.settings.reasoning == "off" and "reason" in str(exc).lower():
+                        with self._lock:
+                            if self.settings.reasoning == "off":
+                                self.settings.reasoning = "low"
+                                self.notes.append(
+                                    f"{self.settings.model} cannot turn reasoning off; "
+                                    "using reasoning=low")
+                        extra = request_extras(self.settings)
+                        continue
+                    raise
                 except RateLimitError:
                     # The client already retried with backoff: fewer calls at once.
                     self._gate.shrink()

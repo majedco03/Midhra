@@ -131,3 +131,47 @@ def test_adaptive_gate_halves_on_rate_limits_and_grows_back():
     for _ in range(10):
         gate.shrink()
     assert gate.limit == 1
+
+
+def test_test_env_never_carries_the_api_key():
+    from midhra.config import test_env
+
+    env = test_env({"OPENROUTER_API_KEY": "sk-or-secret", "api": "sk-or-secret",
+                    "MIDHRA_MODEL": "m", "PATH": "/bin", "HOME": "/h"})
+    assert env == {"PATH": "/bin", "HOME": "/h"}
+
+
+def test_reasoning_off_falls_back_to_low_when_the_model_requires_it(monkeypatch):
+    import httpx
+    from openai import BadRequestError
+
+    from midhra.llm import LLMSettings, OpenAICompatibleLLM
+
+    llm = OpenAICompatibleLLM(LLMSettings(model="m", base_url="https://openrouter.ai/api/v1",
+                                          api_key="k", reasoning="off", max_retries=0))
+    sent = []
+
+    class Msg:
+        content = "ok"
+
+    class Choice:
+        message = Msg()
+
+    class Resp:
+        choices = [Choice()]
+        usage = None
+
+    def create(**kw):
+        sent.append(kw["extra_body"]["reasoning"])
+        if kw["extra_body"]["reasoning"] == {"enabled": False}:
+            req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+            raise BadRequestError(
+                "Reasoning is mandatory for this endpoint and cannot be disabled.",
+                response=httpx.Response(400, request=req), body=None)
+        return Resp()
+
+    monkeypatch.setattr(llm._client.chat.completions, "create", create)
+    assert llm.complete("s", "u") == "ok"
+    assert llm.complete("s", "u") == "ok"
+    assert sent == [{"enabled": False}, {"effort": "low"}, {"effort": "low"}]
+    assert llm.notes and "reasoning=low" in llm.notes[0]
