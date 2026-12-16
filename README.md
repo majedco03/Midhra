@@ -81,6 +81,8 @@ Thinking models write a hidden reasoning trace before every answer, which can ma
 
 **Decisions models.** A `judge_model` such as `google/gemini-decision-2` or `liquid/d1.3-ultra` is called through OpenRouter's Decisions API, which answers the verdict as a typed choice with probabilities in about half a second and bills mostly input tokens. It can't write code, so for the rare pair it calls fusable, the describing model writes the fused version and has the final word; identical pairs need no code.
 
+**Local decisions models.** Prefix the id with `local:` to run an open-weight decisions model on your own machine, with no API cost and no rate limit: `judge_model = "local:LiquidAI/d1-3B"`. Pairs are scored in batches on CUDA, Apple's MPS or the CPU. It needs `torch` and `transformers>=5.14` (`pip install "transformers>=5.14"`), about 7 GB of memory in bf16, and loads the model's own code with `trust_remote_code`, so use only models you trust.
+
 **Parallel calls.** Every description and every verdict is independent, so Midhra sends 32 at a time by default (`workers`, `--workers`, `MIDHRA_WORKERS`). When the provider rate-limits, it halves the number in flight and grows it back as calls succeed, so you can set it high and let it settle.
 
 **Scoped tests.** Most tests never touch a given function. `midhra testmap` runs your suite once under coverage.py with one context per test, and records which tests run each function. Set `scoped_test_command` to your test command with `{tests}` where the test labels go, and each batch of merges runs only the tests that cover the functions it edited:
