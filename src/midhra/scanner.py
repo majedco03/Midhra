@@ -570,6 +570,11 @@ _DELEGATION = re.compile(
 _DOCSTRING = re.compile(rb'^[rRbBuU]{0,2}("""|\'\'\'|"|\').*?\1\s*', re.S)
 
 
+# The wrapper Midhra writes for a shared body in another module imports the
+# helper at call time: ``from .cart import _shared_total return _shared_total(self)``.
+_LOCAL_IMPORT = re.compile(rb"^from [\w.]+ import \w+\s+(?=return )")
+
+
 def _is_trivial(normalized: bytes) -> bool:
     body = normalized.strip()
     if body.startswith(b"{") and body.endswith(b"}"):
@@ -577,5 +582,6 @@ def _is_trivial(normalized: bytes) -> bool:
     if body.startswith(b"=>"):
         body = body[2:].strip()
     body = _DOCSTRING.sub(b"", body, count=1).strip().rstrip(b";").strip()
+    body = _LOCAL_IMPORT.sub(b"", body, count=1).strip()
     # A one-line delegation (return helper(a, b)) has nothing of its own to merge.
     return body in _TRIVIAL_STATEMENTS or _DELEGATION.match(body) is not None

@@ -401,7 +401,7 @@ def _plan_shared_body(
 
     plan = MergePlan(keep, remove)
 
-    def wrapper(data: bytes, fn: Node, shape) -> bytes:
+    def wrapper(data: bytes, fn: Node, shape, local_import: str = "") -> bytes:
         body = fn.child_by_field_name("body")
         colon = next(c for c in fn.children if c.type == ":")
         header = data[fn.start_byte : colon.end_byte].decode()
@@ -411,10 +411,17 @@ def _plan_shared_body(
             def_line_start = data.rfind(b"\n", 0, fn.start_byte) + 1
             indent = data[def_line_start : fn.start_byte].decode() + "    "
         call = f"{helper}({_forward(shape)})"
-        return f"{header}\n{indent}return {'await ' if is_async else ''}{call}".encode()
+        # A cross-module helper is imported inside the wrapper, at call time:
+        # a top-level import could close an import cycle between the modules.
+        lead = f"\n{indent}{local_import}" if local_import else ""
+        return f"{header}{lead}\n{indent}return {'await ' if is_async else ''}{call}".encode()
 
     plan.add(keep.path, Edit(kfn.start_byte, kfn.end_byte, wrapper(kdata, kfn, kshape)))
-    plan.add(remove.path, Edit(rfn.start_byte, rfn.end_byte, wrapper(rdata, rfn, rshape)))
+    local_import = ""
+    if remove.path != keep.path:
+        local_import = f"from {_import_source(remove.path, keep.path)} import {helper}"
+    plan.add(remove.path, Edit(rfn.start_byte, rfn.end_byte,
+                               wrapper(rdata, rfn, rshape, local_import)))
 
     # The helper goes right after the top-level statement that holds the kept method.
     top = kfn
@@ -423,9 +430,6 @@ def _plan_shared_body(
     nl = kdata.find(b"\n", top.end_byte)
     at = len(kdata) if nl == -1 else nl + 1
     plan.add(keep.path, Edit(at, at, ("\n\n" + helper_code).encode()))
-    if remove.path != keep.path:
-        fake = FunctionRecord(**{**keep.to_dict(), "name": helper})
-        plan.add(remove.path, _python_add_import(rdata, rtree.root_node, remove.path, fake))
     plan.references = 2
     plan.mode = "shared-body"
     plan.helper = helper
@@ -524,15 +528,18 @@ def _python_import_edit(
     return Edit(start, end, b"")
 
 
+def _import_source(path: str, keep_path: str) -> str:
+    """How the module at ``path`` names the module at ``keep_path`` in an import."""
+    here, there = PurePosixPath(path).parent, PurePosixPath(keep_path)
+    if here == there.parent and (here.as_posix() not in ("", ".")):
+        return "." + there.stem  # sibling module in the same package
+    parts = _module_parts(keep_path)
+    return ".".join(parts[1:] if parts and parts[0] == "src" else parts)
+
+
 def _python_add_import(data: bytes, module: Node, path: str, keep: FunctionRecord) -> Edit:
     """Insert ``from <keeper's module> import <keeper>`` after the file's imports."""
-    here, there = PurePosixPath(path).parent, PurePosixPath(keep.path)
-    if here == there.parent and (here.as_posix() not in ("", ".")):
-        source = "." + there.stem  # sibling module in the same package
-    else:
-        parts = _module_parts(keep.path)
-        source = ".".join(parts[1:] if parts and parts[0] == "src" else parts)
-    line = f"from {source} import {keep.name}\n".encode()
+    line = f"from {_import_source(path, keep.path)} import {keep.name}\n".encode()
 
     pos = 0
     for child in module.children:
