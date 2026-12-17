@@ -7,8 +7,7 @@ Every merge runs your test suite. If a test fails, the merge is rolled back.
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
-<!-- Demo GIF goes here: midhra run finding a pair, showing the diff, running the tests, keeping the merge.
-![midhra run](docs/demo.gif) -->
+![midhra run merging duplicate functions in a small project, with the tests passing before and after](docs/demo.gif)
 
 AI coding tools write the same helper five times in five files. Linters and copy-paste detectors tell you about it. Midhra fixes it: it finds functions that do the same thing, even when the code looks different, merges them into one, rewrites every call site, and keeps only the merges your tests accept.
 
