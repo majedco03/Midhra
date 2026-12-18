@@ -9,7 +9,7 @@ description = "Find duplicate functions in AI-bloated code and merge them safely
 readme = "README.md"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
-authors = [{ name = "Majed AlDajani" }]
+authors = [{ name = "MC03" }]
 keywords = [
     "duplicate-code", "code-duplication", "refactoring", "clone-detection",
     "code-cleanup", "ai-generated-code", "technical-debt", "code-quality",
