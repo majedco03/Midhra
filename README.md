@@ -7,7 +7,7 @@ Every merge runs your test suite. If a test fails, the merge is rolled back.
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
-![midhra run merging duplicate functions in a small project, with the tests passing before and after](docs/demo.gif)
+![midhra run merging duplicate functions in a small project, with the tests passing before and after](https://github.com/majedco03/Midhra/raw/main/docs/demo.gif)
 
 AI coding tools write the same helper five times in five files. Linters and copy-paste detectors tell you about it. Midhra fixes it: it finds functions that do the same thing, even when the code looks different, merges them into one, rewrites every call site, and keeps only the merges your tests accept.
 
@@ -23,7 +23,7 @@ The 33 undone merges are the point: the model judged them safe, the tests disagr
 ## Install and run
 
 ```sh
-pip install git+https://github.com/majedco03/Midhra.git
+pip install midhra
 cd your-repo && midhra run
 ```
 
